@@ -28,6 +28,7 @@ export class Coordinator {
   constructor(path: string, private config: CoordinatorConfig, private run: Cli) {
     this.db = new DatabaseSync(path);
     this.db.exec(`
+      PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS conversation (
         owner TEXT, channel TEXT, project TEXT, thread TEXT, PRIMARY KEY(owner, channel, project)
       );

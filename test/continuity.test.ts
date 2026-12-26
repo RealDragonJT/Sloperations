@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdtempSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { once } from "node:events";
+import { Worker } from "node:worker_threads";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { deliver, enqueue, openStore, policy } from "../src/continuity.js";
@@ -87,6 +89,87 @@ test("unknown profiles, existing conversation mismatch and cross-project access 
   assert.throws(() => open(path), /Conversation mismatch/);
 });
 
+test("an owner DM waits for a concurrent tool write and is processed once", async t => {
+  const file = temp(t);
+  open(file).close();
+  const replies: string[] = [];
+  const coordinator = new Coordinator(file, {
+    ...profile, provider: "local", model: "test", eventsReady: () => true,
+  }, async () => JSON.stringify({ threadId: "chat", status: "completed", reply: "hello" }));
+  // Release the lock from a separate event loop while DatabaseSync waits.
+  const writer = new Worker(`
+    const { parentPort, workerData } = require("node:worker_threads");
+    const db = new (require("node:sqlite").DatabaseSync)(workerData);
+    db.exec("BEGIN IMMEDIATE");
+    parentPort.postMessage("locked");
+    setTimeout(() => { db.exec("COMMIT"); db.close(); }, 150);
+  `, { eval: true, workerData: file });
+  try {
+    await once(writer, "message");
+    const message = { author: { id: "owner", bot: false }, type: 0, id: "123",
+      channel_id: "private", content: "Hi" };
+    const send = async (text: string) => { replies.push(text); };
+    await coordinator.receive(message, send);
+    await coordinator.receive(message, send);
+    assert.deepEqual(replies, ["hello"]);
+  } finally {
+    await writer.terminate();
+    await coordinator.close();
+  }
+});
+
+test("delayed social deliveries move both the four-hour and rolling daily boundaries", async t => {
+  const db = open();
+  t.after(() => db.close());
+  const delay = 14 * 60000;
+  const discord: Discord = { async send(_, payload) {
+    return { id: "ok", content: payload.content };
+  }, async edit() { assert.fail(); } };
+  const social = (id: string, at: number) => enqueue(db, id, "social", "chat", at).status;
+  assert.equal(social("first", utc(8)), "queued");
+  assert.equal(social("pending", utc(8) + 1), "suppressed");
+  await deliver(db, discord, () => utc(8) + delay);
+  assert.equal(social("early", utc(12)), "suppressed");
+  assert.equal(social("second", utc(12) + delay), "queued");
+  await deliver(db, discord, () => utc(12) + delay);
+  assert.equal(social("tomorrow", utc(32)), "suppressed");
+  assert.equal(social("third", utc(32) + delay), "queued");
+});
+
+test("spacing starts on receipt and a slow send cannot push the next message into quiet hours", async t => {
+  const db = open();
+  t.after(() => db.close());
+  let now = utc(23) - 5000;
+  const sent: string[] = [];
+  const discord: Discord = { async send(_, payload) {
+    sent.push(payload.content);
+    now += 10000;
+    return { id: "ok", content: payload.content };
+  }, async edit() { assert.fail(); } };
+  enqueue(db, "task", "task", "task", now);
+  enqueue(db, "chat", "social", "late", now);
+  await deliver(db, discord, () => now);
+  assert.deepEqual(sent, ["task"]);
+  now = utc(32);
+  enqueue(db, "first", "social", "new", now);
+  await deliver(db, discord, () => now);
+  assert.deepEqual(sent, ["task", "new"]);
+  assert.equal(enqueue(db, "next", "social", "early", utc(36)).status, "suppressed");
+  assert.equal(enqueue(db, "next", "social", "on time", utc(36) + 10000).status, "queued");
+});
+
+test("the drain suppresses an old pending social message that violates actual delivery spacing", async t => {
+  const db = open();
+  t.after(() => db.close());
+  // Simulate a queue inherited from an earlier bridge version.
+  db.exec(`INSERT INTO notifications(id,kind,content,created,sent,receipt)
+    VALUES ('old','social',NULL,${utc(8)},${utc(8) + 840000},'receipt'),
+           ('legacy','social','hello',${utc(12)},NULL,NULL)`);
+  await deliver(db, { async send() { assert.fail(); }, async edit() { assert.fail(); } }, () => utc(12));
+  assert.equal(enqueue(db, "legacy", "social", "hello", utc(17)).status, "suppressed");
+  assert.equal(enqueue(db, "valid", "social", "hello", utc(17)).status, "queued");
+});
+
 test("a lost receipt retries with the same nonce on restart and does not block other messages", async t => {
   const path = temp(t);
   let db = open(path);
@@ -103,13 +186,13 @@ test("a lost receipt retries with the same nonce on restart and does not block o
   };
   enqueue(db, "first", "reminder", "@everyone", utc(1));
   enqueue(db, "second", "reminder", "hello", utc(1));
-  await assert.rejects(deliver(db, discord, utc(1)));
+  await assert.rejects(deliver(db, discord, () => utc(1)));
   db.close();
   db = open(path);
-  await deliver(db, discord, utc(1) + 1000);
+  await deliver(db, discord, () => utc(1) + 1000);
   assert.equal(calls.length, 2);
-  await deliver(db, discord, utc(1) + 5001);
-  await deliver(db, discord, utc(1) + 6000);
+  await deliver(db, discord, () => utc(1) + 5001);
+  await deliver(db, discord, () => utc(1) + 6000);
   assert.equal(calls.length, 3);
   assert.equal(calls[0], calls[2]);
   assert.notEqual(calls[0], calls[1]);
@@ -126,17 +209,17 @@ test("quiet hours defer task reports, allow requested reminders and suppress soc
   assert.equal(social(0), "suppressed");
   enqueue(db, "a", "task", "report", utc(1));
   enqueue(db, "b", "reminder", "remind", utc(1));
-  await deliver(db, discord, utc(1));
+  await deliver(db, discord, () => utc(1));
   assert.deepEqual(sent, ["remind"]);
   assert.equal(social(7), "queued");
-  await deliver(db, discord, utc(7));
+  await deliver(db, discord, () => utc(7));
   assert.deepEqual(sent, ["remind", "report", "chat"]);
   assert.equal(social(8), "suppressed");
   assert.equal(social(12), "queued");
-  assert.equal(social(17), "suppressed");
-  await deliver(db, discord, utc(17));
+  await deliver(db, discord, () => utc(17));
   assert.equal(sent.length, 3);
   assert.equal(social(12), "suppressed");
+  assert.equal(social(17), "queued"); // Expired messages never reached the owner.
   assert.equal(social(23), "suppressed");
   db.close();
   assert.throws(() => policy({ COORDINATOR_QUIET_HOURS: "28-9" }));

@@ -69,19 +69,26 @@ function settings(db: DatabaseSync): Policy {
   return JSON.parse(String(db.prepare("SELECT policy FROM profile WHERE id=1").get()!.policy));
 }
 
+const socialLifetime = 15 * 60000;
+
+function socialAllowed(db: DatabaseSync, now: number, p: Policy, reservePending: boolean) {
+  if (!p.social || quiet(now, p)) return false;
+  // Only a receipt counts as delivery. Reserve one slot while a live social
+  // message is queued, but never count the pending row against its own send.
+  if (reservePending && db.prepare(`SELECT 1 FROM notifications
+    WHERE kind='social' AND sent IS NULL AND created>=?`).get(now - socialLifetime)) return false;
+  const counts = db.prepare(`SELECT COUNT(*) AS n, MAX(sent) AS last FROM notifications
+    WHERE kind='social' AND receipt IS NOT NULL AND sent>?`).get(now - 24 * 3600000)!;
+  return Number(counts.n) < 2 && (counts.last === null || now - Number(counts.last) >= 4 * 3600000);
+}
+
 export function enqueue(db: DatabaseSync, id: string, kind: Kind, content: string, now = Date.now()) {
   db.exec("BEGIN IMMEDIATE");
   try {
     const prior = db.prepare("SELECT sent,receipt FROM notifications WHERE id=?").get(id);
     if (prior) return { status: prior.sent === null ? "queued" : prior.receipt ? "delivered" : "suppressed",
       duplicate: true };
-    if (kind === "social") {
-      const p = settings(db);
-      const counts = db.prepare(`SELECT COUNT(*) AS n,MAX(created) AS last FROM notifications
-        WHERE kind='social' AND created>?`).get(now - 86400000)!;
-      if (!p.social || quiet(now, p) || Number(counts.n) >= 2 ||
-          (counts.last !== null && now - Number(counts.last) < 14400000)) return { status: "suppressed" };
-    }
+    if (kind === "social" && !socialAllowed(db, now, settings(db), true)) return { status: "suppressed" };
     db.prepare("INSERT INTO notifications(id,kind,content,created) VALUES (?,?,?,?)")
       .run(id, kind, content, now);
     return { status: "queued" };
@@ -90,18 +97,20 @@ export function enqueue(db: DatabaseSync, id: string, kind: Kind, content: strin
 
 // One bridge drains this database. Keep the nonce stable across lost receipts
 // and restarts. Discord enforces nonces only for a limited window.
-export async function deliver(db: DatabaseSync, discord: Discord, now = Date.now()) {
+export async function deliver(db: DatabaseSync, discord: Discord, clock = Date.now) {
   const profile = db.prepare("SELECT binding FROM profile WHERE id=1").get()!;
   const channel = JSON.parse(String(profile.binding))[2];
   const p = settings(db);
-  const asleep = quiet(now, p);
+  const start = clock();
   const rows = db.prepare(`SELECT id,kind,content,created,attempts FROM notifications
     WHERE sent IS NULL AND retry<=? AND (?=0 OR kind<>'task') ORDER BY rowid LIMIT 10`)
-    .all(now, Number(asleep));
+    .all(start, Number(quiet(start, p)));
   let failed = false;
   for (const row of rows) {
     const id = String(row.id);
-    if (row.kind === "social" && (!p.social || asleep || now - Number(row.created) > 900000)) {
+    const now = clock();
+    if (row.kind === "task" && quiet(now, p)) continue;
+    if (row.kind === "social" && (now - Number(row.created) > socialLifetime || !socialAllowed(db, now, p, false))) {
       db.prepare("UPDATE notifications SET content=NULL,sent=? WHERE id=?").run(now, id);
       continue;
     }
@@ -109,10 +118,10 @@ export async function deliver(db: DatabaseSync, discord: Discord, now = Date.now
     try {
       const receipt = await discord.send(channel, { ...body(String(row.content)), nonce, enforce_nonce: true });
       if (!receipt.id) throw new Error("Missing receipt");
-      db.prepare("UPDATE notifications SET sent=?,receipt=?,content=NULL WHERE id=?").run(now, receipt.id, id);
+      db.prepare("UPDATE notifications SET sent=?,receipt=?,content=NULL WHERE id=?").run(clock(), receipt.id, id);
     } catch {
       failed = true;
-      const retry = now + Math.min(300000, 5000 * 2 ** Number(row.attempts));
+      const retry = clock() + Math.min(300000, 5000 * 2 ** Number(row.attempts));
       db.prepare("UPDATE notifications SET attempts=attempts+1,retry=? WHERE id=?").run(retry, id);
     }
   }
