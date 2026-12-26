@@ -12,7 +12,7 @@ export type Machine = {
   shareQuestions?: boolean;
 };
 type Row = Awaited<ReturnType<T3["threads"]>>["threads"][number];
-type Tracking = { watermark: number; active: Row[]; online?: boolean };
+type Tracking = { watermark: number; active: Row[]; online?: boolean; baselineComplete?: boolean };
 const live = ["queued", "preparing", "starting", "running", "waiting"];
 const isActive = (row: Row) => row.waiting || live.includes(row.status);
 const green = 0x38bd91, blue = 0x609cff, red = 0xf16969, amber = 0xf5bd58, gray = 0x919baa;
@@ -45,7 +45,8 @@ async function scan(t3: T3, previous?: Tracking) {
         const found = rows.get(row.thread);
         if (!found || row.updated >= found.updated) rows.set(row.thread, row);
       }
-      if (!statuses && (!previous || page.threads.some(r => r.updated <= previous.watermark))) break;
+      // Older databases only recorded the first page. Backfill them once too.
+      if (!statuses && previous?.baselineComplete && page.threads.some(r => r.updated < previous.watermark)) break;
       cursor = page.next ?? undefined;
     } while (cursor !== undefined);
   }
@@ -176,11 +177,12 @@ export class Router {
         // Renaming an old thread can bump updatedAt without a new run.
         const changed = known?.run !== row.run || known?.status !== row.status;
         if (isActive(row) || (row.run && changed && previous && previous.watermark >= 0 &&
+            (known || previous.baselineComplete) &&
             (previous.active.some(r => r.thread === row.thread && r.run === row.run) ||
               row.updated > previous.watermark))) this.run(m, row);
         if (changed) remember.run(m.environmentId, row.thread, row.run, row.status);
       }
-      this.status(m, previous, { watermark, active, online: true });
+      this.status(m, previous, { watermark, active, online: true, baselineComplete: true });
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");

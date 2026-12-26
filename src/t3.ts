@@ -1,5 +1,6 @@
 export type Topic = "thread.needs_input" | "thread.input_resolved";
 export type Kind = "user_input" | "approval";
+export class ResponseDenied extends Error {}
 export type Key = { threadId: string; requestId: string };
 export type Input = Key & { kind: Kind };
 export type Question = {

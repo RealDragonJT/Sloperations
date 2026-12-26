@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import type { Call } from "./t3.js";
+import { ResponseDenied, type Call } from "./t3.js";
 
 export type Cli = (args: string[], input?: string) => Promise<string>;
 
@@ -58,6 +58,14 @@ export function localMcp(port: number, run: Cli = cli, request = fetch): Call {
     });
     if (!response.ok) throw new Error("Local MCP returned HTTP " + response.status);
     const rpc = await response.json();
+    if (rpc?.id === 1 && !rpc.error && rpc.result?.isError && name === "t3_pending_request" &&
+        "arguments" in params && (params.arguments as { action?: string })?.action === "respond") {
+      // Only a specific, explicit refusal is safe to distinguish from a lost receipt.
+      const text = rpc.result.content?.[0]?.text;
+      let code: unknown;
+      try { code = JSON.parse(text)?.code; } catch { /* Keep unstructured failure details private. */ }
+      if (code === "runtime_mode_escalation_denied") throw new ResponseDenied();
+    }
     if (rpc?.id !== 1 || rpc.error || !rpc.result || rpc.result.isError) throw new Error("MCP call failed");
     return method === "events/poll" ? rpc.result : rpc.result.structuredContent;
   };

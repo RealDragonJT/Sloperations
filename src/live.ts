@@ -141,6 +141,7 @@ async function start() {
     if (event.type === 19) {
       const outcome = await bridge.reply(event);
       if (outcome === "invalid") await send("That choice isn't available. Reply to the original question.");
+      if (outcome === "denied") await send("T3 rejected my access to this thread. Please answer in T3.");
       if (outcome === "ignored") await send("That reply has no open question. Send a new DM to chat.");
       return;
     }

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Bridge } from "../src/bridge.js";
+import { localMcp } from "../src/host.js";
 import { publisher, type Notice, type Publish } from "../src/publish.js";
 import { Router, machines } from "../src/routing.js";
 import { Inbox, Machine, owner, reply, ticket } from "../src/simulation.js";
@@ -92,6 +93,84 @@ test("linked questions reach only the owner DM and a reply targets the same host
   assert.equal(await bridge.reply(reply("2", "1")), "ignored");
   await bridge.close();
   router.close();
+});
+
+test("second approval in one run gets a fresh DM, repeated scans and restarts do not", async t => {
+  const { t3, data, publish } = fixture();
+  const dir = mkdtempSync(join(tmpdir(), "approvals-"));
+  t.after(() => rmSync(dir, { force: true, recursive: true }));
+  const router = new Router(":memory:", publish);
+  const inbox = new Inbox();
+  const open = () => new Bridge(join(dir, "events.sqlite"), owner, inbox, new Map([[host.alias, { t3 }]]));
+  let bridge = open();
+  const tick = () => router.sync(host, t3, bridge);
+  data.rows = [{ ...row, waitingForInput: true }];
+  await tick();
+  await bridge.close();
+  bridge = open();
+  try {
+    await tick();
+    assert.equal(inbox.messages.size, 1);
+    data.rows = [row];
+    await tick();
+    assert.match(inbox.messages.get("1")!.content, /Closed/);
+    data.rows = [{ ...row, waitingForInput: true }];
+    await tick();
+    await tick();
+    assert.equal(inbox.messages.size, 2);
+    assert.match(inbox.messages.get("2")!.content, /permission request/);
+    assert.equal(await bridge.reply(reply("2", "yes")), "ignored");
+  } finally {
+    await bridge.close();
+    router.close();
+  }
+});
+
+test("renaming a historical run beyond page one stays quiet, a new run posts", async () => {
+  const { sent, publish } = fixture();
+  const router = new Router(":memory:", publish);
+  const history = Array.from({ length: 26 }, (_, n) => ({
+    ...row, threadId: "thread-" + n, status: "completed", updatedAt: new Date(1000 - n).toISOString(),
+  }));
+  const t3 = new T3(async (_, params) => {
+    const { cursor = 0, statuses } = (params as { arguments: { cursor?: number; statuses?: string[] } }).arguments;
+    if (statuses) return { threads: [], nextCursor: null };
+    return { threads: history.slice(cursor, cursor + 25), nextCursor: cursor ? null : 25 };
+  });
+  const tick = async () => { await router.sync(host, t3); await router.flush(); };
+  await tick();
+  history.unshift({ ...history.pop()!, title: "Renamed", updatedAt: new Date(2000).toISOString() });
+  await tick();
+  assert.deepEqual(sent.map(s => s.channel), ["machine-status"]);
+  history[0] = { ...history[0]!, latestRunId: "two", updatedAt: new Date(3000).toISOString() };
+  await tick();
+  assert.deepEqual(sent.map(s => s.channel), ["machine-status", "example", "completed"]);
+  router.close();
+});
+
+test("a T3 access refusal sends the owner to T3 without retrying or leaking the error", async () => {
+  const inbox = new Inbox();
+  let dispatches = 0;
+  const call = localMcp(4444, async () => "fixture", async (_, init) => {
+    const { action } = JSON.parse(String(init?.body)).params.arguments;
+    if (action === "respond") {
+      dispatches++;
+      const text = JSON.stringify({ code: "runtime_mode_escalation_denied", message: "private details" });
+      return Response.json({ id: 1, result: { isError: true, content: [{ type: "text", text }] } });
+    }
+    const structuredContent = action === "list" ? { requestIds: [ticket.requestId] } :
+      { requestId: ticket.requestId, questions: [{ id: "food", question: "Snack?", options: [] }] };
+    return Response.json({ id: 1, result: { structuredContent } });
+  });
+  const bridge = new Bridge(":memory:", owner, inbox, new Map([[host.alias,
+    { t3: new T3(call, host.environmentId), shareQuestions: true }]]));
+  await bridge.reconcile(host.alias, [ticket]);
+  assert.equal(await bridge.reply(reply("1", "snack")), "denied");
+  assert.match(inbox.messages.get("1")!.content, /Answer in T3/);
+  assert.doesNotMatch(inbox.messages.get("1")!.content, /private details/);
+  assert.equal(await bridge.reply(reply("1", "snack")), "ignored");
+  assert.equal(dispatches, 1);
+  await bridge.close();
 });
 
 test("debounce outages, report recovery and route failed runs between scans", async () => {
