@@ -12,6 +12,8 @@ coverage/
 /config.*
 /data/
 /instance/
+/layout.json
+/routes.json
 /memory/
 /personality/
 /secrets/
