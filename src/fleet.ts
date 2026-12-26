@@ -15,23 +15,26 @@ export class Fleet {
     for (const item of configured) this.members.set(item.host.environmentId, item);
   }
 
-  async discover() {
+  async discover(reconcile?: (hosts: Machine[]) => void) {
     const links = await this.local.links();
     const linked = new Set(links.filter(l => !l.expired).map(l => l.id));
-    const aliases = new Set(Array.from(this.members.values(), m => m.host.alias));
-    for (const [id, m] of this.members) {
-      if (m.automatic && !linked.has(id)) this.members.delete(id);
-    }
+    const next = new Map([...this.members].filter(([id, m]) => !m.automatic || linked.has(id)));
+    const aliases = new Set(Array.from(next.values(), m => m.host.alias));
     for (const id of linked) {
-      if (this.members.has(id)) continue;
+      if (next.has(id)) continue;
       const alias = "host-" + createHash("sha256").update(id).digest("hex").slice(0, 10);
       if (aliases.has(alias)) continue;
       aliases.add(alias);
-      this.members.set(id, { host: { alias, environmentId: id }, api: new T3(this.call, id), automatic: true });
+      next.set(id, { host: { alias, environmentId: id }, api: new T3(this.call, id), automatic: true });
     }
-    const results = await Promise.allSettled([...this.members.values()].map(async m => {
+    const results = await Promise.allSettled([...next.values()].map(async m => {
       m.host.discovered = await m.api.projects(this.allowed);
     }));
+    // A failed link lookup is never an empty inventory. Persist retirements
+    // before dropping any members from the polling set.
+    reconcile?.([...next.values()].map(m => m.host));
+    this.members.clear();
+    for (const [id, m] of next) this.members.set(id, m);
     return results.every(r => r.status === "fulfilled");
   }
 }

@@ -89,6 +89,8 @@ Thread mappings override project mappings. Use provisioned channel slugs. Unmapp
 
 With discovery enabled the service checks direct T3 links and paginated project lists every five minutes. Discovered machines have opaque aliases and status reporting only. Removing a link removes that automatic source on the next successful refresh. Explicit fleet entries remain authoritative. Display names and workspace paths are never copied to Discord. The fleet card reports counts. Matching a project title to a configured project slug routes activity there, with unmatched projects going to `miscellaneous`. No channel creation, login, question sharing or additional permissions are inferred from a name match. Add explicit mappings to enable project questions.
 
+If a project match changes during a run, the previous card points to the new channel. A successful inventory that drops a machine marks its outstanding cards inactive. A failed link lookup leaves the previous fleet intact. Reconnecting a retired environment starts with a fresh baseline.
+
 Run cards describe the task category using a fixed vocabulary inferred from the title and show whether work was delegated. This classification can be approximate. It does not include raw titles or summaries generated from the conversation.
 
 ## Infrastructure notifications

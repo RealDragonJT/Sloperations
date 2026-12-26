@@ -121,11 +121,10 @@ async function start() {
     let healthy: boolean | undefined;
     async function tick() {
       if (discovery && Date.now() >= refreshAt) {
-        const ok = await inventory.discover().catch(() => false);
+        const ok = await inventory.discover(hosts => worker.inventory(hosts)).catch(() => false);
         if (discoveryHealthy !== ok) log(ok ? "T3 inventory healthy" : "T3 inventory incomplete. Retrying.");
         discoveryHealthy = ok;
         refreshAt = Date.now() + (ok ? 300_000 : 60_000);
-        worker.inventory([...inventory.members.values()].map(m => m.host));
       }
       const results = await Promise.allSettled([...inventory.members.values()].map(({host, api, automatic}) =>
         worker.sync(host, api, automatic || host.alias === machine ? undefined : bridge,
