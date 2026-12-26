@@ -1,0 +1,251 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { Bridge, type Source } from "../src/bridge.js";
+import { Inbox, Machine, owner, question, reply, ticket } from "../src/simulation.js";
+import { T3 } from "../src/t3.js";
+
+async function setup(t: TestContext) {
+  const inbox = new Inbox();
+  const machine = new Machine();
+  const other = new Machine();
+  const sources = new Map<string, Source>([
+    ["first", { t3: machine.t3, shareQuestions: true }],
+    ["second", { t3: other.t3, shareQuestions: true }],
+  ]);
+  const dir = mkdtempSync(join(tmpdir(), "sloperations-"));
+  const file = join(dir, "state.sqlite");
+  const start = () => new Bridge(file, owner, inbox, sources);
+  const app = { bridge: start() };
+  t.after(async () => {
+    await app.bridge.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const sync = () => app.bridge.sync("first");
+  const restart = async () => {
+    await app.bridge.close();
+    app.bridge = start();
+  };
+  await sync();
+  await app.bridge.sync("second");
+  return { app, machine, other, inbox, sync, restart, sources, file };
+}
+
+test("a reply targets one exact request and competing replies cannot dispatch twice", async t => {
+  const { app, machine, inbox, sync } = await setup(t);
+  machine.ask();
+  machine.ask();
+  await sync();
+  assert.equal(inbox.messages.size, 1);
+  assert.match(inbox.messages.get("1")!.content, /2\. JSON/);
+  assert.equal(await app.bridge.reply(reply("1", "3")), "invalid");
+  assert.equal(await app.bridge.reply(reply("1", "other")), "invalid");
+  assert.deepEqual(await Promise.all(["2", "1"].map(value => app.bridge.reply(reply("1", value)))),
+    ["accepted", "ignored"]);
+  assert.deepEqual(machine.answers, [{ format: "JSON" }]);
+  assert.deepEqual(machine.calls.at(-1), {
+    name: "t3_pending_request", arguments: {
+      action: "respond", requestId: ticket.requestId, threadId: ticket.threadId, answers: { format: "JSON" },
+    },
+  });
+  assert.match(inbox.messages.get("1")!.content, /Closed/);
+});
+
+test("same thread and request IDs from two machines remain isolated", async t => {
+  const { app, machine, other, inbox, sync } = await setup(t);
+  machine.ask();
+  other.ask();
+  await sync();
+  await app.bridge.sync("second");
+  assert.equal(inbox.messages.size, 2);
+  await app.bridge.reply(reply("2", "1"));
+  assert.deepEqual(other.answers, [{ format: "CSV" }]);
+  assert.deepEqual(machine.answers, []);
+});
+
+test("an answer in T3 closes the DM even across restart and replay", async t => {
+  const { app, machine, inbox, sync, restart } = await setup(t);
+  machine.ask();
+  await sync();
+  await restart();
+  machine.resolve();
+  await sync();
+  machine.ask();
+  await sync();
+  assert.equal(inbox.messages.size, 1);
+  assert.match(inbox.messages.get("1")!.content, /Closed/);
+  assert.equal(await app.bridge.reply(reply("1", "1")), "ignored");
+  assert.deepEqual(machine.answers, []);
+});
+
+test("a resolution arriving before its question suppresses stale notification", async t => {
+  const { machine, inbox, sync } = await setup(t);
+  machine.resolve();
+  await sync();
+  machine.ask();
+  await sync();
+  assert.equal(inbox.messages.size, 0);
+});
+
+test("only a direct owner reply to the original DM reaches T3", async t => {
+  const { app, machine, sync } = await setup(t);
+  machine.ask();
+  await sync();
+  const calls = machine.calls.length;
+  for (const patch of [
+    { author: { id: "guest" } }, { guild_id: "server" }, { channel_id: "other" },
+    { author: { ...reply("1", "").author, bot: true } }, { webhook_id: "hook" },
+    { type: 0 }, { content: "   " }, { message_reference: undefined },
+    { message_reference: { message_id: "unknown" } },
+    { message_reference: { type: 1, message_id: "1" } },
+    { message_reference: { message_id: "1", channel_id: "other" } },
+  ]) {
+    assert.equal(await app.bridge.reply({ ...reply("1", "2"), ...patch }), "ignored");
+  }
+  assert.equal(machine.calls.length, calls);
+});
+
+test("notifications are generic by default and never read the question", async t => {
+  const { app, machine, inbox, sources, sync } = await setup(t);
+  sources.set("first", { t3: machine.t3 });
+  machine.ask();
+  await sync();
+  assert.doesNotMatch(inbox.messages.get("1")!.content, /format/);
+  assert.equal(await app.bridge.reply(reply("1", "1")), "ignored");
+  assert.doesNotMatch(JSON.stringify(machine.calls), /"read"/);
+});
+
+test("approvals cannot use the question tool even if sharing is enabled", async t => {
+  const { app, machine, inbox, sync } = await setup(t);
+  const approval = { ...ticket, kind: "approval" } as const;
+  machine.ask(approval);
+  await sync();
+  assert.match(inbox.messages.get("1")!.content, /permission/);
+  assert.equal(await app.bridge.reply(reply("1", "yes")), "ignored");
+  machine.resolve(approval);
+  await sync();
+  assert.match(inbox.messages.get("1")!.content, /Closed/);
+  assert.doesNotMatch(JSON.stringify(machine.calls), /t3_pending_request/);
+});
+
+test("unsupported forms stay in T3 without copying the prompt", async t => {
+  const { app, machine, inbox, sync } = await setup(t);
+  const forms = [
+    [question, question], [{ ...question, multiSelect: true }],
+    [{ ...question, question: "a".repeat(2001) }], [{ ...question, initialAnswer: "private" }],
+    [{ ...question, options: [{ label: "x", description: "", value: "y" }] }],
+  ];
+  for (const [i, form] of forms.entries()) {
+    machine.questions = form;
+    machine.ask({ ...ticket, requestId: "req-" + i });
+    await sync();
+    assert.match(inbox.messages.get(String(i + 1))!.content, /Open T3/);
+    assert.equal(await app.bridge.reply(reply(String(i + 1), "1")), "ignored");
+  }
+});
+
+test("a changed prompt invalidates its old reply", async t => {
+  const { app, machine, sync } = await setup(t);
+  machine.ask();
+  await sync();
+  machine.questions = [{ ...question, question: "Something else?" }];
+  assert.equal(await app.bridge.reply(reply("1", "1")), "changed");
+  assert.deepEqual(machine.answers, []);
+});
+
+test("missing resolution is caught by checking pending IDs before dispatch", async t => {
+  const { app, machine, sync } = await setup(t);
+  machine.ask();
+  await sync();
+  machine.pending.clear();
+  assert.equal(await app.bridge.reply(reply("1", "1")), "closed");
+  assert.deepEqual(machine.answers, []);
+});
+
+test("free text works across restart without storing raw messages", async t => {
+  const { app, machine, inbox, sync, restart, file, sources } = await setup(t);
+  machine.questions = [{ ...question, question: "@everyone sample-private-prompt", options: [] }];
+  machine.ask();
+  await sync();
+  assert.deepEqual(inbox.messages.get("1")!.allowed_mentions, { parse: [] });
+  assert.equal(inbox.messages.get("1")!.flags, 4);
+  await restart();
+  assert.throws(() => new Bridge(file, { ...owner, userId: "other" }, inbox, sources), /separate ledger/);
+  assert.equal(await app.bridge.reply(reply("1", "sample-private-response")), "accepted");
+  assert.deepEqual(machine.answers, [{ format: "sample-private-response" }]);
+  assert.equal(readFileSync(file).includes("sample-private"), false);
+});
+
+test("Discord retry keeps its nonce and failed closing edits are retried", async t => {
+  const { app, machine, inbox, sync, restart } = await setup(t);
+  machine.ask();
+  inbox.loseReceipt = true;
+  await assert.rejects(sync(), AggregateError);
+  inbox.loseReceipt = false;
+  await restart();
+  await sync();
+  assert.equal(inbox.messages.size, 1);
+  inbox.failEdit = true;
+  await assert.rejects(app.bridge.reply(reply("1", "2")), /edit/);
+  inbox.failEdit = false;
+  await sync();
+  assert.match(inbox.messages.get("1")!.content, /Closed/);
+  assert.equal(machine.answers.length, 1);
+});
+
+test("a nonce retry cannot bind a new question to an older DM", async t => {
+  const { app, machine, inbox, sync } = await setup(t);
+  machine.ask();
+  inbox.loseReceipt = true;
+  await assert.rejects(sync(), AggregateError);
+  inbox.loseReceipt = false;
+  machine.questions = [{ ...question, question: "A different question?" }];
+  await sync();
+  assert.match(inbox.messages.get("1")!.content, /Check this request/);
+  assert.equal(await app.bridge.reply(reply("1", "1")), "ignored");
+  assert.deepEqual(machine.answers, []);
+});
+
+test("a lost T3 acknowledgement never causes a second write", async t => {
+  const { app, machine, inbox, sync, restart } = await setup(t);
+  machine.ask();
+  await sync();
+  machine.loseReceipt = true;
+  await assert.rejects(app.bridge.reply(reply("1", "1")), /receipt/);
+  await restart();
+  assert.equal(await app.bridge.reply(reply("1", "1")), "ignored");
+  await sync();
+  assert.equal(machine.answers.length, 1);
+  assert.match(inbox.messages.get("1")!.content, /Closed/);
+});
+
+test("a failure before dispatch leaves the answer to the user in T3", async t => {
+  const { app, machine, inbox, sources, sync, restart } = await setup(t);
+  machine.ask();
+  await sync();
+  sources.get("first")!.t3 = new T3(async (method, params) => {
+    if (JSON.stringify(params).includes('"respond"')) throw new Error("offline");
+    return machine.call(method, params);
+  });
+  await assert.rejects(app.bridge.reply(reply("1", "1")), /offline/);
+  await restart();
+  await sync();
+  assert.match(inbox.messages.get("1")!.content, /Check this request/);
+  assert.equal(await app.bridge.reply(reply("1", "2")), "ignored");
+  assert.deepEqual(machine.answers, []);
+});
+
+test("malformed pages fail before checkpointing, and history gaps are surfaced", async t => {
+  const { sources, machine, sync, inbox } = await setup(t);
+  machine.ask();
+  sources.get("first")!.t3 = new T3(async () => ({
+    events: [{ data: { type: "thread.needs_input" } }], cursor: "99", hasMore: false, truncated: false,
+  }));
+  await assert.rejects(sync(), /Invalid T3 input event/);
+  sources.get("first")!.t3 = machine.t3;
+  machine.truncated = true;
+  assert.deepEqual(await sync(), { more: false, truncated: true });
+  assert.equal(inbox.messages.size, 1);
+});
