@@ -40,7 +40,8 @@ export function body(content: string): Body {
 
 export function prompt(machine: string, q: Question) {
   const choices = q.options.map((option, i) =>
-    (i + 1) + ". " + option.label + (option.description ? " — " + option.description : ""));
+    (i + 1) + ". " + option.label + (option.description && option.description !== option.label
+      ? " — " + option.description : ""));
   const instruction = choices.length === 0 ? "Reply directly with your answer."
     : q.allowCustomAnswer ? "Reply with a choice number or your own answer."
     : "Reply with a choice number.";

@@ -10,6 +10,7 @@ export type Machine = {
   projects?: Record<string, string>;
   threads?: Record<string, string>;
   shareQuestions?: boolean;
+  questionChannels?: string[];
 };
 type Row = Awaited<ReturnType<T3["threads"]>>["threads"][number];
 type Tracking = { watermark: number; active: Row[]; online?: boolean; baselineComplete?: boolean };
@@ -57,7 +58,8 @@ export class Router {
   private db: DatabaseSync;
   private failures = new Map<string, number>();
 
-  constructor(path: string, private publish: Publish, destination = "test") {
+  constructor(path: string, private publish: Publish, destination = "test",
+              private questionUrl?: (machine: string, thread: string) => string | undefined) {
     this.db = new DatabaseSync(path);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS hosts (alias TEXT PRIMARY KEY, snapshot TEXT);
@@ -121,11 +123,13 @@ export class Router {
       : active ? [row.status === "waiting" ? "Waiting" : "In progress", blue] as const
       : success ? ["Completed", green] as const : failed ? ["Failed", red] as const
       : [row.status === "ended" ? "No longer active" : "Stopped", gray] as const;
+    const link = row.waiting && this.questionUrl?.(m.alias, row.thread);
     const notice: Notice = {
       identity: row.provider === "claudeAgent" ? "claude" :
         ["codex", "claude", "antigravity"].includes(row.provider) ? row.provider : "agent",
       title: label + " · " + project,
-      description: m.alias + " · Run " + ref + (row.waiting ? "\nCheck your DMs or open T3." : ""),
+      description: m.alias + " · Run " + ref + (link ? "\n[View question](" + link + ")" :
+        row.waiting ? "\nCheck your DMs or open T3." : ""),
       url: "https://app.t3.codes/threads/" + encodeURIComponent(m.environmentId) + "/" + encodeURIComponent(row.thread),
       color,
     };
@@ -162,6 +166,20 @@ export class Router {
     }
     const visible = rows.filter(r => r.project !== excludeProject);
     const active = visible.filter(isActive);
+    // Resolve the bot message before queuing the attention card. An unavailable
+    // question must not prevent independent status updates from being recorded.
+    let questionsFailed = false;
+    if (bridge) {
+      try {
+        const pending: Input[] = [];
+        for (const r of active.filter(r => r.waiting)) {
+          const ids = await t3.pendingIds(r.thread);
+          for (const requestId of ids) pending.push({ threadId: r.thread, requestId, kind: "user_input" });
+          if (!ids.length) pending.push({ threadId: r.thread, requestId: "review/" + r.run, kind: "approval" });
+        }
+        await bridge.reconcile(m.alias, pending);
+      } catch { questionsFailed = true; }
+    }
     const watermark = Math.max(previous?.watermark ?? 0, ...rows.map(r => r.updated));
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -188,15 +206,7 @@ export class Router {
       this.db.exec("ROLLBACK");
       throw error;
     }
-    if (bridge) {
-      const pending: Input[] = [];
-      for (const r of active.filter(r => r.waiting)) {
-        const ids = await t3.pendingIds(r.thread);
-        for (const requestId of ids) pending.push({ threadId: r.thread, requestId, kind: "user_input" });
-        if (!ids.length) pending.push({ threadId: r.thread, requestId: "review/" + r.run, kind: "approval" });
-      }
-      await bridge.reconcile(m.alias, pending);
-    }
+    if (questionsFailed) throw new Error("Question sync pending");
   }
 
   close() { this.db.close(); }

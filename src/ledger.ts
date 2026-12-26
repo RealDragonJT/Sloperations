@@ -7,6 +7,7 @@ export type Ticket = Input & {
   machine: string;
   nonce: string;
   messageId: string | null;
+  panel: string | null;
   fingerprint: string | null;
   state: "queued" | "open" | "local" | "uncertain" | "closed" | "done";
 };
@@ -32,6 +33,9 @@ export class Ledger {
         state TEXT NOT NULL, PRIMARY KEY(machine, threadId, requestId)
       );
     `);
+    if (!db.prepare("PRAGMA table_info(tickets)").all().some(column => column.name === "panel")) {
+      db.exec("ALTER TABLE tickets ADD COLUMN panel TEXT");
+    }
     db.prepare("INSERT OR IGNORE INTO recipient VALUES (1, ?, ?)").run(owner.userId, owner.dmChannelId);
     if (!db.prepare("SELECT 1 FROM recipient WHERE userId=? AND dmChannelId=?")
       .get(owner.userId, owner.dmChannelId)) {
@@ -82,6 +86,10 @@ export class Ledger {
 
   lookup(messageId: string) {
     return this.db.prepare("SELECT * FROM tickets WHERE messageId=?").get(messageId) as Ticket | undefined;
+  }
+
+  pinPanel(t: Ticket, panel: string) {
+    this.db.prepare("UPDATE tickets SET panel=? WHERE nonce=? AND panel IS NULL").run(panel, t.nonce);
   }
 
   delivered(t: Ticket, messageId: string, fingerprint: string | null) {

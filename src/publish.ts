@@ -1,7 +1,7 @@
 import { Routes, type REST } from "discord.js";
 import { verifyChannel, verifyHook, type Target } from "./provision.js";
 
-type Manifest = Target & {
+export type Manifest = Target & {
   routes: Record<string, { channelId: string; webhookId?: string }>;
   identities: Record<string, string>;
 };
@@ -14,28 +14,33 @@ export type Notice = {
 };
 export type Publish = (channel: string, notice: Notice, message?: string) => Promise<string>;
 
+export async function destination(rest: Pick<REST, "get">, target: Target, manifest: Manifest, name: string) {
+  if (manifest.guildId !== target.guildId || manifest.botId !== target.botId ||
+      manifest.ownerId !== target.ownerId) throw new Error("Foreign route manifest");
+  const route = manifest.routes[name];
+  if (!route?.webhookId || !/^\d{15,22}$/.test(route.webhookId) ||
+      !/^\d{15,22}$/.test(route.channelId)) throw new Error("Invalid route");
+  const guild = await rest.get(Routes.guild(target.guildId)) as { id: string; owner_id: string };
+  if (guild.id !== target.guildId || guild.owner_id !== target.ownerId) throw new Error("Server changed");
+  const channel = await rest.get(Routes.channel(route.channelId)) as Parameters<typeof verifyChannel>[0];
+  if (channel.id !== route.channelId || !channel.parent_id) throw new Error("Channel changed");
+  verifyChannel(channel, target, name, channel.parent_id);
+  return { id: channel.id, webhookId: route.webhookId };
+}
+
 export function publisher(rest: Pick<REST, "get" | "post" | "patch">,
                           target: Target, manifest: Manifest): Publish {
   if (manifest.guildId !== target.guildId || manifest.botId !== target.botId ||
       manifest.ownerId !== target.ownerId) throw new Error("Foreign route manifest");
 
   return async (name, notice, message) => {
-    const route = manifest.routes[name];
-    if (!route?.webhookId || !/^\d{15,22}$/.test(route.webhookId) ||
-        !/^\d{15,22}$/.test(route.channelId) || (message && !/^\d{15,22}$/.test(message))) {
-      throw new Error("Invalid route");
-    }
-    const { guildId, ownerId } = target;
-    const guild = await rest.get(Routes.guild(guildId)) as { id: string; owner_id: string };
-    if (guild.id !== guildId || guild.owner_id !== ownerId) throw new Error("Server changed");
-    const channel = await rest.get(Routes.channel(route.channelId)) as Parameters<typeof verifyChannel>[0];
-    if (channel.id !== route.channelId || !channel.parent_id) throw new Error("Channel changed");
-    verifyChannel(channel, target, name, channel.parent_id);
+    if (message && !/^\d{15,22}$/.test(message)) throw new Error("Invalid message");
+    const channel = await destination(rest, target, manifest, name);
     // Never store tokens or use URLs from configuration, agents or Discord messages.
-    const hook = await rest.get(Routes.webhook(route.webhookId)) as
+    const hook = await rest.get(Routes.webhook(channel.webhookId)) as
       Parameters<typeof verifyHook>[0] & { token: string };
     verifyHook(hook, target, channel.id);
-    if (hook.id !== route.webhookId || !/^[a-zA-Z0-9._-]+$/.test(hook.token ?? "")) {
+    if (hook.id !== channel.webhookId || !/^[a-zA-Z0-9._-]+$/.test(hook.token ?? "")) {
       throw new Error("Webhook changed");
     }
     const { identity, ...embed } = notice;
