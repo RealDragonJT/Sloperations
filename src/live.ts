@@ -10,6 +10,7 @@ import { cli, localMcp } from "./host.js";
 import { T3 } from "./t3.js";
 import { publisher } from "./publish.js";
 import { machines, Router } from "./routing.js";
+import { Fleet } from "./fleet.js";
 
 const log = (message: string) => console.log(message);
 
@@ -107,12 +108,31 @@ async function start() {
     const worker = router = new Router(join(state, "routing.sqlite"), publish,
       JSON.stringify([guild, botId, userId]), (alias, thread) => bridge.questionUrl(alias, thread));
     for (const [alias, source] of configured) sources.set(alias, source);
+    const discovery = process.env.DISCOVER_FLEET === "true";
+    const channels = discovery ? JSON.parse(readFileSync(join(state, "layout.json"), "utf8")).projects : [];
+    const inventory = new Fleet(t3, call, fleet.map(host => ({
+      host, api: configured.get(host.alias)!.t3, automatic: false,
+    })), channels);
+    const inbox = join(state, "operations");
+    mkdirSync(inbox, { recursive: true, mode: 0o700 });
+    let refreshAt = 0;
+    let discoveryHealthy: boolean | undefined;
     worker.online(machine, fleet.length, basename(realpathSync(".")));
     let healthy: boolean | undefined;
     async function tick() {
-      const results = await Promise.allSettled(fleet.map(m => worker.sync(m, sources.get(m.alias)!.t3,
-        m.alias === machine ? undefined : bridge, m.alias === machine ? setting("T3_PROJECT") : undefined)));
-      const complete = results.every(r => r.status === "fulfilled");
+      if (discovery && Date.now() >= refreshAt) {
+        const ok = await inventory.discover().catch(() => false);
+        if (discoveryHealthy !== ok) log(ok ? "T3 inventory healthy" : "T3 inventory incomplete. Retrying.");
+        discoveryHealthy = ok;
+        refreshAt = Date.now() + (ok ? 300_000 : 60_000);
+        worker.inventory([...inventory.members.values()].map(m => m.host));
+      }
+      const results = await Promise.allSettled([...inventory.members.values()].map(({host, api, automatic}) =>
+        worker.sync(host, api, automatic || host.alias === machine ? undefined : bridge,
+          host.alias === machine ? setting("T3_PROJECT") : undefined)));
+      let complete = results.every(r => r.status === "fulfilled");
+      try { worker.collect(inbox); }
+      catch { complete = false; }
       const sent = await worker.flush().then(() => true, () => false);
       if (healthy !== (complete && sent)) {
         healthy = complete && sent;

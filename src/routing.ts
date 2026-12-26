@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Bridge } from "./bridge.js";
 import type { Notice, Publish } from "./publish.js";
 import type { Input, T3 } from "./t3.js";
+import { collect } from "./operations.js";
 
 export type Machine = {
   alias: string;
@@ -11,6 +12,8 @@ export type Machine = {
   threads?: Record<string, string>;
   shareQuestions?: boolean;
   questionChannels?: string[];
+  // Runtime-only routing hints. Never used by question panels.
+  discovered?: Record<string, string>;
 };
 type Row = Awaited<ReturnType<T3["threads"]>>["threads"][number];
 type Tracking = { watermark: number; active: Row[]; online?: boolean; baselineComplete?: boolean };
@@ -102,6 +105,17 @@ export class Router {
     if (failed) throw new Error("Pending deliveries");
   }
 
+  collect(directory: string) {
+    collect(directory, (key, channel, notice) => this.queue(key, channel, notice));
+  }
+
+  inventory(members: Machine[]) {
+    const summary = members.map(m => m.alias + " · " +
+      (m.discovered ? Object.keys(m.discovered).length + " projects" : "inventory pending"));
+    this.queue("inventory", "machine-status", { identity: "system", title: "T3 fleet",
+      description: summary.sort().join("\n").slice(0, 4000), color: blue });
+  }
+
   online(host: string, count: number, revision?: string) {
     this.queue("router", "activity-log", { identity: "coordinator", title: "Event routing enabled",
       description: host + " · " + count + " configured T3 environments", color: blue });
@@ -115,7 +129,8 @@ export class Router {
     const key = JSON.stringify([m.environmentId, row.thread, row.run]);
     const ref = createHash("sha256").update(key).digest("hex").slice(0, 7);
     const project = (m.threads && Object.hasOwn(m.threads, row.thread) && m.threads[row.thread]) ||
-      (m.projects && Object.hasOwn(m.projects, row.project) && m.projects[row.project]) || "miscellaneous";
+      (m.projects && Object.hasOwn(m.projects, row.project) && m.projects[row.project]) ||
+      (m.discovered && Object.hasOwn(m.discovered, row.project) && m.discovered[row.project]) || "miscellaneous";
     const active = isActive(row);
     const success = row.status === "completed";
     const failed = row.status === "failed";
@@ -128,7 +143,8 @@ export class Router {
       identity: row.provider === "claudeAgent" ? "claude" :
         ["codex", "claude", "antigravity"].includes(row.provider) ? row.provider : "agent",
       title: label + " · " + project,
-      description: m.alias + " · Run " + ref + (link ? "\n[View question](" + link + ")" :
+      description: (row.delegated ? "Delegated · " : "") + (row.category ?? "Agent task") +
+        " · " + m.alias + " · Run " + ref + (link ? "\n[View question](" + link + ")" :
         row.waiting ? "\nCheck your DMs or open T3." : ""),
       url: "https://app.t3.codes/threads/" + encodeURIComponent(m.environmentId) + "/" + encodeURIComponent(row.thread),
       color,

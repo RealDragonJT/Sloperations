@@ -53,6 +53,21 @@ function simpleQuestion(questions: unknown[]): Question | null {
   return { id: q.id, question: q.question, options, allowCustomAnswer };
 }
 
+// Reduce untrusted titles to a fixed vocabulary at the transport boundary.
+// Never retain a title, prompt, path, branch or free-form provider output.
+function category(title: unknown) {
+  const text = typeof title === "string" ? title.slice(0, 300) : "";
+  if (/\b(review|audit|pull request|pr)\b/i.test(text)) return "Code review";
+  if (/\b(deploy\w*|release|rollout)\b/i.test(text)) return "Release work";
+  if (/\b(repair|fix\w*|debug\w*|bug|failure|crash)\b/i.test(text)) return "Troubleshooting";
+  if (/\b(test\w*|verify|verification|qa)\b/i.test(text)) return "Verification";
+  if (/\b(maintenance|updates?|upgrade\w*|backup\w*)\b/i.test(text)) return "Maintenance";
+  if (/\b(research|investigat\w*|explore|analy\w*)\b/i.test(text)) return "Investigation";
+  if (/\b(design|mockup\w*|ui|layout|prototype)\b/i.test(text)) return "Design";
+  if (/\b(implement\w*|add|build\w*|create|integrat\w*)\b/i.test(text)) return "Implementation";
+  return "Agent task";
+}
+
 export class T3 {
   constructor(private readonly call: Call, private readonly environmentId?: string) {}
 
@@ -60,6 +75,36 @@ export class T3 {
     return this.call("tools/call", { name, arguments: {
       ...args, ...(this.environmentId ? { environmentId: this.environmentId } : {}),
     } });
+  }
+
+  async links() {
+    if (this.environmentId) throw new Error("Discovery is local only");
+    const data = await this.tool("t3_environment_links", {});
+    if (!record(data) || !Array.isArray(data.links)) throw new Error("Invalid environment list");
+    return data.links.map(link => {
+      if (!record(link) || !nonempty(link.environmentId) || !/^[a-z0-9_-]{1,128}$/i.test(link.environmentId) ||
+          !nonempty(link.status)) throw new Error("Invalid environment");
+      return { id: link.environmentId, expired: link.status === "expired" };
+    });
+  }
+
+  async projects(allowed: ReadonlySet<string>) {
+    let cursor = 0;
+    const projects = new Map<string, string>();
+    for (;;) {
+      const page = await this.tool("t3_project_list", { limit: 25, cursor });
+      if (!record(page) || !Array.isArray(page.projects)) throw new Error("Invalid project page");
+      for (const p of page.projects) {
+        if (!record(p) || !nonempty(p.id) || typeof p.title !== "string") throw new Error("Invalid project");
+        if (p.archivedAt || p.deletedAt) continue;
+        const slug = p.title.trim().toLowerCase();
+        projects.set(p.id, allowed.has(slug) ? slug : "miscellaneous");
+      }
+      if (page.nextCursor === null) return Object.fromEntries(projects);
+      if (typeof page.nextCursor !== "number" || !Number.isSafeInteger(page.nextCursor) ||
+          page.nextCursor <= cursor) throw new Error("Invalid project cursor");
+      cursor = page.nextCursor;
+    }
   }
 
   async threads(statuses?: string[], cursor?: number) {
@@ -77,6 +122,7 @@ export class T3 {
           !nonempty(t.updatedAt) || !Number.isFinite(Date.parse(t.updatedAt)) ||
           typeof t.waitingForInput !== "boolean") throw new Error("Invalid thread");
       return { thread: t.threadId, project: t.projectId, run: t.latestRunId, status: t.status,
+        category: category(t.title), delegated: nonempty(t.parentThreadId),
         waiting: t.waitingForInput, updated: Date.parse(t.updatedAt),
         provider: nonempty(t.providerInstanceId) ? t.providerInstanceId : "" };
     });
