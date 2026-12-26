@@ -1,0 +1,87 @@
+import { DatabaseSync } from "node:sqlite";
+import type { Message, Owner } from "./discord.js";
+import type { Cli } from "./host.js";
+
+export type CoordinatorConfig = Owner & {
+  eventsReady: () => boolean;
+  project: string;
+  provider: string;
+  model: string;
+};
+
+type Event = Message & { id: string };
+
+export function isOwnerDM(owner: Owner, event: Event) {
+  return event.author.id === owner.userId && event.channel_id === owner.dmChannelId &&
+    !event.guild_id && !event.webhook_id && !event.author.bot &&
+    !!event.id && typeof event.content === "string" && !!event.content.trim();
+}
+
+// The regular DM conversation has one dedicated thread. Never forward an
+// unmatched Discord reply as a new instruction or guess a destination.
+export class Coordinator {
+  private db: DatabaseSync;
+  private queue = Promise.resolve();
+
+  constructor(path: string, private config: CoordinatorConfig, private run: Cli) {
+    this.db = new DatabaseSync(path);
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS conversation (
+        owner TEXT, channel TEXT, project TEXT, thread TEXT, PRIMARY KEY(owner, channel, project)
+      );
+      CREATE TABLE IF NOT EXISTS received (message TEXT PRIMARY KEY);
+    `);
+  }
+
+  receive(event: Event, send: (text: string) => Promise<void>) {
+    if (!isOwnerDM(this.config, event) || event.type !== 0 || event.message_reference) {
+      return Promise.resolve();
+    }
+    if (!this.config.eventsReady()) {
+      return send("T3 is still syncing. I didn't start anything. Check !status, then resend your message.");
+    }
+    const result = this.queue.then(async () => {
+      const { userId, dmChannelId, project, provider, model } = this.config;
+      const key = [userId, dmChannelId, project];
+      const row = this.db.prepare("SELECT thread FROM conversation WHERE owner=? AND channel=? AND project=?")
+        .get(...key);
+      if (this.db.prepare("SELECT 1 FROM received WHERE message=?").get(event.id)) return;
+      if (row && row.thread === null) throw new Error("Unconfirmed coordinator launch");
+      const thread = row?.thread;
+      if (thread) {
+        const state = JSON.parse(await this.run(["thread", "show", String(thread), "--messages", "0", "--json"]));
+        if (state?.thread?.threadId !== thread || state.thread.pendingRequestCount !== 0) {
+          await send("Check my pending request in T3 before sending a new instruction.");
+          return;
+        }
+      }
+      this.db.prepare("INSERT INTO received VALUES (?)").run(event.id);
+      if (!row) this.db.prepare("INSERT INTO conversation VALUES (?, ?, ?, NULL)").run(...key);
+      const args = thread
+        ? ["thread", "send", String(thread), "-"]
+        : ["thread", "start", project, "-", "--title", "Discord DMs", "--provider", provider, "--model", model];
+      const input = "Private DM from the authenticated owner. Reply directly in this conversation. " +
+        "The bridge delivers your final answer to Discord. Never send it separately.\n\n" + event.content;
+      const result = JSON.parse(await this.run([...args, "--wait", "--json"], input));
+      if (typeof result?.threadId !== "string" || !result.threadId || (thread && result.threadId !== thread)) {
+        throw new Error("Unexpected coordinator thread");
+      }
+      if (!thread) {
+        this.db.prepare("UPDATE conversation SET thread=? WHERE owner=? AND channel=? AND project=?")
+          .run(result.threadId, ...key);
+      }
+      if (result.status === "waiting") return;
+      if (result.status !== "completed" || typeof result.reply !== "string" || !result.reply.trim()) {
+        throw new Error("No coordinator reply");
+      }
+      await send(result.reply);
+    });
+    this.queue = result.catch(() => {});
+    return result;
+  }
+
+  async close() {
+    await this.queue;
+    this.db.close();
+  }
+}

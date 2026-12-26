@@ -2,11 +2,11 @@
 
 A self-hosted Discord bridge for [T3 Code](https://github.com/t3dotgg/t3code). When a coding agent needs a decision, the goal is to answer from the original thread or a Discord DM, whichever is closer.
 
-**Early prototype.** You can run the two-way question flow locally today. Both services are simulated. There is no live bot, sign-in flow or background daemon yet.
+**Early prototype.** Try the offline simulator or run a private Discord bot on a single T3 host. The live adapter listens for owner DMs and polls the local T3 server. Server chat is disabled.
 
 ## Try it offline
 
-Use Node.js 22.14+ (Node 24 recommended) and pnpm 11.1.0. The install downloads development tools. After that, the demo and tests need no network access, accounts or keys.
+Use Node.js 22.14+ (Node 24 recommended) and pnpm 11.1.0. After installation, the demo and tests need no network access, accounts or keys.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -17,6 +17,28 @@ pnpm test
 The first simulated thread asks which format to export. By default the owner replies with `2`, which the bridge maps to the **JSON** option. Try `pnpm demo 1` to choose CSV instead. A second question is answered inside T3. Its DM closes and a late Discord reply is ignored.
 
 Node 22 may print an experimental warning for its built-in SQLite module.
+
+## Run privately on a T3 host
+
+Use a dedicated bot and a dedicated T3 project for the coordinator. The account running the service needs the local `t3` CLI in PATH, a running server with MCP Events support and a signed-in provider. The CLI and MCP formats target the December 2026 nightly builds and may change.
+
+1. Invite the bot to a private server containing the owner. Allow DMs. The client requests only Guilds and Direct Messages intents.
+2. Put the bot token alone in a restricted file outside the repository. Configure the following environment variables in a private service manager.
+3. Run `pnpm install --frozen-lockfile`, `pnpm build` and `pnpm start`. Keep the state directory across upgrades.
+
+| Variable | Value |
+| --- | --- |
+| `DISCORD_TOKEN_FILE` | Absolute path to the token file |
+| `DISCORD_BOT_ID`, `DISCORD_GUILD_ID`, `DISCORD_OWNER_ID` | Bot user, server and trusted user IDs |
+| `STATE_DIRECTORY` | Private directory for the SQLite databases |
+| `MACHINE_ALIAS`, `T3_PORT` | Stable machine label and local server port |
+| `T3_PROJECT` | ID of the dedicated T3 project |
+| `T3_PROVIDER`, `T3_MODEL` | Installed provider instance ID and model ID |
+| `SHARE_QUESTIONS` | Optional. Set to `true` only if the owner can receive questions from every local project in Discord. |
+
+DM `!status` to check connectivity without running a model. New instructions wait for the first successful sync. If you message the bot before then, it asks you to resend once connected and never queues the original instruction. A new text DM starts or resumes one persistent conversation. Use Discord's Reply action on a question to answer it. Quoted replies never start a new conversation. Files and audio are ignored.
+
+**Trust boundary.** Anyone controlling the configured Discord account can give instructions to a real agent with the project's permissions. Protect that account, restrict the project and set coordinator instructions there. The local adapter issues temporary T3 sessions with orchestration read and operate scopes. It uses the host CLI for chat and sends polling and question requests only to loopback. DMs and replies are retained in Discord and T3. If the first launch loses its receipt, inspect the dedicated project before recovering the conversation mapping. Never blindly replay a task.
 
 ## How it works
 
@@ -37,9 +59,9 @@ Node 22 may print an experimental warning for its built-in SQLite module.
 
 ## Next milestones
 
-- Connect a single T3 environment over authenticated MCP and a private Discord bot over the Gateway. Verify reconnects, event gaps, rate limits and simultaneous answers against both services.
+- Expand live coverage of reconnects, history gaps, rate limits and simultaneous answers.
 - Add guided setup for multiple machines and an owner-controlled notification policy.
-- Build a persistent coordinator that delegates work, tracks blockers and reports completion. Keep optional personalities and memory separate from the rules that authorize actions.
+- Add proactive completion reports and richer memory alongside the persistent DM conversation.
 
 ## Contributing
 
