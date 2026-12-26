@@ -40,6 +40,29 @@ DM `!status` to check connectivity without running a model. New instructions wai
 
 **Trust boundary.** Anyone controlling the configured Discord account can give instructions to a real agent with the project's permissions. Protect that account, restrict the project and set coordinator instructions there. The local adapter issues temporary T3 sessions with orchestration read and operate scopes. It uses the host CLI for chat and sends polling and question requests only to loopback. DMs and replies are retained in Discord and T3. If the first launch loses its receipt, inspect the dedicated project before recovering the conversation mapping. Never blindly replay a task.
 
+## Provision one private Discord server
+
+Setup runs from the host CLI only. Joining a server, starting the service or receiving a DM never provisions a server. Use a server owned by the configured Discord owner. Grant the bot Manage Channels, Manage Webhooks, View Channels and, if setting a nickname, Change Nickname. No Administrator permission is needed.
+
+Store a private `layout.json` in `STATE_DIRECTORY`, outside this checkout. Replace the placeholders with your own values. Only explicitly listed project slugs will be published as channel names.
+
+```json
+{
+  "guildId": "YOUR_SERVER_ID",
+  "guildName": "Your private server",
+  "coordinator": "Nova",
+  "nickname": "Dispatch",
+  "projects": ["example"],
+  "identities": { "system": "Dispatch", "agent": "Assistant" }
+}
+```
+
+After building, run `pnpm setup:server` with the same private environment as the bot. This previews changes. Review the plan, then run `pnpm setup:server --apply YOUR_SERVER_ID` with the numeric ID copied from Discord. The ID must match both the runtime and the private layout. Setup also checks the logged-in bot, server name and server owner. Run only one setup process at a time.
+
+The command creates private categories and text channels for operations, infrastructure, projects and the coordinator. The owner, bot and server administrators can see them. Existing unrelated channels stay intact. Rerun after a partial failure to add missing resources. Permission drift or ambiguous matches require manual review. It never deletes channels or rewrites their permissions.
+
+One webhook per event destination can use different sender names. Setup verifies the result and saves channel IDs, webhook IDs and configured names in private `routes.json` without webhook tokens. This prepares routing only. The DM service does not yet publish server events or accept server commands.
+
 ## How it works
 
 1. [The T3 adapter](src/t3.ts) polls `thread.needs_input` and `thread.input_resolved` for each machine, including child threads. It calls only `t3_pending_request` for questions.
