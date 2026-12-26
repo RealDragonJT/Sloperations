@@ -31,7 +31,8 @@ export function localMcp(port: number, run: Cli = cli, request = fetch, answerTo
     const name = "name" in params ? params.name : null;
     if (method === "events/poll"
         ? name !== "thread.needs_input" && name !== "thread.input_resolved"
-        : method !== "tools/call" || (name !== "t3_pending_request" && name !== "t3_thread_list")) {
+        : method !== "tools/call" || typeof name !== "string" || !["t3_pending_request", "t3_thread_list",
+          "t3_project_list", "t3_environment_links"].includes(name)) {
       throw new Error("Unsupported MCP operation");
     }
     const answering = name === "t3_pending_request" && "arguments" in params &&
@@ -60,6 +61,7 @@ export function localMcp(port: number, run: Cli = cli, request = fetch, answerTo
       } }),
     });
     if (dedicated && [401, 403].includes(response.status)) throw new ResponseDenied();
+    if (!dedicated && response.status === 401) renewAt = 0;
     if (!response.ok) throw new Error("Local MCP returned HTTP " + response.status);
     const rpc = await response.json();
     if (rpc?.id === 1 && !rpc.error && rpc.result?.isError && answering) {

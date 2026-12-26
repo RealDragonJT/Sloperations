@@ -35,6 +35,7 @@ Use a dedicated bot and a dedicated T3 project for the coordinator. The account 
 | `T3_PROJECT` | ID of the dedicated T3 project |
 | `T3_PROVIDER`, `T3_MODEL` | Installed provider instance ID and model ID |
 | `T3_ANSWER_TOKEN_FILE` | Optional protected file with a dedicated MCP access token for the same local T3 host. Used only for submitting question answers. |
+| `DISCOVER_FLEET` | Optional. Set to `true` with a private server layout and fleet configuration to discover direct T3 links and projects. |
 | `SHARE_QUESTIONS` | Optional. Set to `true` only if the owner can receive questions from every local project in Discord. |
 
 DM `!status` to check connectivity without running a model. New instructions wait for the first successful sync. If you message the bot before then, it asks you to resend once connected and never queues the original instruction. A new text DM starts or resumes one persistent conversation. Use Discord's Reply action on a question to answer it. Quoted replies never start a new conversation. Files and audio are ignored.
@@ -79,10 +80,26 @@ After setup, create `fleet.json` in the private state directory and restart the 
 Thread mappings override project mappings. Use provisioned channel slugs. Unmapped runs go to `miscellaneous`. Webhook identities use the configured `codex`, `claude`, `antigravity`, `agent`, `coordinator` or `system` names. Every send and edit rechecks the server owner, private channel permissions, bot-owned webhook and destination. Administrators can see cards, including T3 links and routing labels. Cards omit titles, prompts, answers and agent output. The local coordinator project is excluded.
 
 - Each scan updates the project and active cards in place. Waiting requests appear in `needs-attention`. Final successes and failures get separate posts. Answer in T3, via DM or on an enabled project card. Linked questions stay generic unless that source opts in to `shareQuestions`. Approval requests always require T3.
-- Machine status changes after three consecutive scan failures and on recovery. The activity log shows routing startup. When the working directory is named with a full Git commit hash, the bridge announces its own revision in `deployments`. External deployment systems and OS jobs need separate integrations.
+- Machine status changes after three consecutive scan failures and on recovery. The activity log shows routing startup. When the working directory is named with a full Git commit hash, the bridge announces its own revision in `deployments`. External deployment and OS jobs can submit events as described below.
 - Scans run about every 20 seconds. The first scan reads all pages to remember historical outcomes without posting them. Upgrading from a partial baseline requires one full scan too. T3 lists expose the latest run per thread. Rapid successive runs, changes during pagination or archived threads can hide intermediate states. A missing active run is marked inactive without guessing its outcome.
 - T3 checks both the bridge's own session and the environment link before accepting a reply. The CLI-issued MCP session can be capped at `approval-required` even on a full-access link. If T3 refuses the answer, respond in T3. The bridge never retries the answer or forwards it as chat.
 - Keep `routing.sqlite` private and use one worker. It stores snapshots, card payloads and receipts. Failed deliveries retry independently and coalesce to the latest state. A lost webhook receipt can produce a duplicate. After a permissions change, restore the private layout before retrying. Use separate state directories for separate servers.
+
+## Discover linked environments and projects
+
+With discovery enabled the service checks direct T3 links and paginated project lists every five minutes. Discovered machines have opaque aliases and status reporting only. Removing a link removes that automatic source on the next successful refresh. Explicit fleet entries remain authoritative. Display names and workspace paths are never copied to Discord. The fleet card reports counts. Matching a project title to a configured project slug routes activity there, with unmatched projects going to `miscellaneous`. No channel creation, login, question sharing or additional permissions are inferred from a name match. Add explicit mappings to enable project questions.
+
+If a project match changes during a run, the previous card points to the new channel. A successful inventory that drops a machine marks its outstanding cards inactive. A failed link lookup leaves the previous fleet intact. Reconnecting a retired environment starts with a fresh baseline.
+
+Run cards describe the task category using a fixed vocabulary inferred from the title and show whether work was delegated. This classification can be approximate. It does not include raw titles or summaries generated from the conversation.
+
+## Infrastructure notifications
+
+Trusted local monitors can atomically rename a JSON file into `STATE_DIRECTORY/operations`. Use a unique repeatable event ID as the filename (1–100 lowercase letters, digits or hyphens, followed by `.json`). Keep the directory private. For example, a successful deployment could produce `{"kind":"deployed","target":"example-preview","revision":"abcdef1234"}`. The bridge accepts files up to 2 KiB, queues each event in SQLite before removing it, and retries delivery across restarts. Invalid files stay in place for inspection.
+
+- Deployment kinds are `branch`, `deploying`, `deployed`, `build` and `deployFailed`. Report branch changes separately from verified deployments. Use `build` for a change detected on the running site.
+- Maintenance kinds are `os`, `agents`, `pending`, `reboot`, `backup`, `credential`, `failure` and `recovery`.
+- Supply a public-safe target label (letters, digits and hyphens, up to 60 characters). Optional fields are a lowercase hex revision (7–64 characters) and a nonnegative package count. Do not include logs, credentials or private paths. Collectors, schedules and credential storage are host-specific.
 
 ## Optional project questions
 

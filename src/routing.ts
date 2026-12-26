@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Bridge } from "./bridge.js";
 import type { Notice, Publish } from "./publish.js";
 import type { Input, T3 } from "./t3.js";
+import { collect } from "./operations.js";
 
 export type Machine = {
   alias: string;
@@ -11,9 +12,11 @@ export type Machine = {
   threads?: Record<string, string>;
   shareQuestions?: boolean;
   questionChannels?: string[];
+  // Runtime-only routing hints. Never used by question panels.
+  discovered?: Record<string, string>;
 };
 type Row = Awaited<ReturnType<T3["threads"]>>["threads"][number];
-type Tracking = { watermark: number; active: Row[]; online?: boolean; baselineComplete?: boolean };
+type Tracking = { watermark: number; active: Row[]; online?: boolean; baselineComplete?: boolean; label?: string };
 const live = ["queued", "preparing", "starting", "running", "waiting"];
 const isActive = (row: Row) => row.waiting || live.includes(row.status);
 const green = 0x38bd91, blue = 0x609cff, red = 0xf16969, amber = 0xf5bd58, gray = 0x919baa;
@@ -102,6 +105,57 @@ export class Router {
     if (failed) throw new Error("Pending deliveries");
   }
 
+  collect(directory: string) {
+    collect(directory, (key, channel, notice) => this.queue(key, channel, notice));
+  }
+
+  // Drop undelivered cards instead of announcing obsolete work. Delivered
+  // messages keep their IDs for retries and for a route that moves back.
+  private retireCards(key: string, title: string, description: string, currentProject?: string) {
+    const rows = this.db.prepare("SELECT channel,message,payload FROM cards WHERE key=?").all(key);
+    for (const row of rows) {
+      const channel = String(row.channel);
+      if (channel === "completed" || channel === "failures") continue;
+      if (currentProject && [currentProject, "active-tasks", "needs-attention"].includes(channel)) continue;
+      if (!row.message) {
+        this.db.prepare("DELETE FROM cards WHERE key=? AND channel=?").run(key, channel);
+        continue;
+      }
+      const { identity } = JSON.parse(String(row.payload)) as Notice;
+      this.queue(key, channel, { identity, title, description, color: gray });
+    }
+  }
+
+  inventory(members: Machine[]) {
+    const present = new Set(members.map(m => m.environmentId));
+    const summary = members.map(m => m.alias + " · " +
+      (m.discovered ? Object.keys(m.discovered).length + " projects" : "inventory pending"));
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // hosts.alias stores the environment ID. Read persisted snapshots so
+      // links removed while this process was stopped are reconciled too.
+      for (const saved of this.db.prepare("SELECT alias,snapshot FROM hosts").all()) {
+        const id = String(saved.alias);
+        if (present.has(id)) continue;
+        const old: Tracking = JSON.parse(String(saved.snapshot));
+        const title = (old.label ?? "T3 source") + " · Inactive";
+        const reason = "Monitoring stopped. The final task status is unknown.";
+        for (const row of old.active) {
+          this.retireCards(JSON.stringify([id, row.thread, row.run]), title, reason);
+        }
+        this.retireCards("connection:" + id, title, "This source is no longer in the fleet.");
+        this.db.prepare("DELETE FROM hosts WHERE alias=?").run(id);
+        if (old.label) this.failures.delete(old.label);
+      }
+      this.queue("inventory", "machine-status", { identity: "system", title: "T3 fleet",
+        description: summary.sort().join("\n").slice(0, 4000), color: blue });
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   online(host: string, count: number, revision?: string) {
     this.queue("router", "activity-log", { identity: "coordinator", title: "Event routing enabled",
       description: host + " · " + count + " configured T3 environments", color: blue });
@@ -115,7 +169,8 @@ export class Router {
     const key = JSON.stringify([m.environmentId, row.thread, row.run]);
     const ref = createHash("sha256").update(key).digest("hex").slice(0, 7);
     const project = (m.threads && Object.hasOwn(m.threads, row.thread) && m.threads[row.thread]) ||
-      (m.projects && Object.hasOwn(m.projects, row.project) && m.projects[row.project]) || "miscellaneous";
+      (m.projects && Object.hasOwn(m.projects, row.project) && m.projects[row.project]) ||
+      (m.discovered && Object.hasOwn(m.discovered, row.project) && m.discovered[row.project]) || "miscellaneous";
     const active = isActive(row);
     const success = row.status === "completed";
     const failed = row.status === "failed";
@@ -128,11 +183,13 @@ export class Router {
       identity: row.provider === "claudeAgent" ? "claude" :
         ["codex", "claude", "antigravity"].includes(row.provider) ? row.provider : "agent",
       title: label + " · " + project,
-      description: m.alias + " · Run " + ref + (link ? "\n[View question](" + link + ")" :
+      description: (row.delegated ? "Delegated · " : "") + (row.category ?? "Agent task") +
+        " · " + m.alias + " · Run " + ref + (link ? "\n[View question](" + link + ")" :
         row.waiting ? "\nCheck your DMs or open T3." : ""),
       url: "https://app.t3.codes/threads/" + encodeURIComponent(m.environmentId) + "/" + encodeURIComponent(row.thread),
       color,
     };
+    this.retireCards(key, "Moved · " + project, "Follow this task in #" + project + ".", project);
     this.queue(key, project, notice);
     this.queue(key, "active-tasks", notice, !active);
     this.queue(key, "needs-attention", row.waiting ? notice :
@@ -148,7 +205,8 @@ export class Router {
         color: next.online ? green : red,
       });
     }
-    this.db.prepare("INSERT OR REPLACE INTO hosts VALUES (?,?)").run(m.environmentId, JSON.stringify(next));
+    this.db.prepare("INSERT OR REPLACE INTO hosts VALUES (?,?)")
+      .run(m.environmentId, JSON.stringify({ ...next, label: m.alias }));
   }
 
   async sync(m: Machine, t3: T3, bridge?: Pick<Bridge, "reconcile">, excludeProject?: string) {
