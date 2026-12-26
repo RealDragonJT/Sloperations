@@ -1,0 +1,120 @@
+import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { body, type Discord, type Owner } from "./discord.js";
+
+export type Profile = Owner & { project: string; bot: string };
+export type Policy = { zone: string; quiet?: [number, number]; social: boolean };
+
+export function policy(env: NodeJS.ProcessEnv): Policy {
+  const zone = env.COORDINATOR_TIMEZONE || "UTC";
+  new Intl.DateTimeFormat("en", { timeZone: zone });
+  const hours = env.COORDINATOR_QUIET_HOURS;
+  const social = env.COORDINATOR_SOCIAL === "true";
+  if (!hours) return { zone, social };
+  if (!/^([01]?\d|2[0-3])-([01]?\d|2[0-3])$/.test(hours)) throw new Error("Invalid quiet hours");
+  const [a, b] = hours.split("-").map(Number) as [number, number];
+  if (a === b) throw new Error("Invalid quiet hours");
+  return { zone, quiet: [a, b], social };
+}
+
+function quiet(now: number, p: Policy) {
+  if (!p.quiet) return false;
+  const h = Number(new Intl.DateTimeFormat("en-GB", {
+    hour: "2-digit", hourCycle: "h23", timeZone: p.zone,
+  }).format(now));
+  const [a, b] = p.quiet;
+  return a < b ? h >= a && h < b : h >= a || h < b;
+}
+
+// The bridge binds its private database once. A project-scoped tool process
+// can open only this initialized profile, and never chooses a destination.
+export function openStore(file: string, project: string, profile?: Profile, settings?: Policy) {
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA secure_delete=ON");
+    if (profile && settings) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS profile (id INTEGER PRIMARY KEY, binding TEXT, policy TEXT);
+        CREATE TABLE IF NOT EXISTS memories (
+          key TEXT PRIMARY KEY, kind TEXT, text TEXT, source TEXT, updated INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS assignments (
+          id TEXT PRIMARY KEY, target TEXT, summary TEXT, state TEXT, updated INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS notifications (
+          id TEXT PRIMARY KEY, kind TEXT, content TEXT, created INTEGER, sent INTEGER,
+          receipt TEXT, attempts INTEGER DEFAULT 0, retry INTEGER DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS notification_pending ON notifications(retry) WHERE sent IS NULL;
+      `);
+      // Also protect upgrades of an existing conversation database.
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation'").get() &&
+          db.prepare("SELECT 1 FROM conversation WHERE owner<>? OR channel<>? OR project<>?")
+            .get(profile.userId, profile.dmChannelId, project)) throw new Error("Conversation mismatch");
+      if (!project || project !== profile.project) throw new Error("Wrong project");
+      const key = JSON.stringify([project, profile.userId, profile.dmChannelId, profile.bot]);
+      db.prepare("INSERT OR IGNORE INTO profile VALUES (1,?,?)").run(key, JSON.stringify(settings));
+      if (!db.prepare("UPDATE profile SET policy=? WHERE id=1 AND binding=?")
+        .run(JSON.stringify(settings), key).changes) throw new Error("Wrong owner or bot");
+    }
+    const row = db.prepare("SELECT binding FROM profile WHERE id=1").get();
+    if (!project || !row || JSON.parse(String(row.binding))[0] !== project) throw new Error("Wrong project");
+    return db;
+  } catch (error) { db.close(); throw error; }
+}
+
+export type Kind = "reminder" | "task" | "social";
+
+function settings(db: DatabaseSync): Policy {
+  return JSON.parse(String(db.prepare("SELECT policy FROM profile WHERE id=1").get()!.policy));
+}
+
+export function enqueue(db: DatabaseSync, id: string, kind: Kind, content: string, now = Date.now()) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const prior = db.prepare("SELECT sent,receipt FROM notifications WHERE id=?").get(id);
+    if (prior) return { status: prior.sent === null ? "queued" : prior.receipt ? "delivered" : "suppressed",
+      duplicate: true };
+    if (kind === "social") {
+      const p = settings(db);
+      const counts = db.prepare(`SELECT COUNT(*) AS n,MAX(created) AS last FROM notifications
+        WHERE kind='social' AND created>?`).get(now - 86400000)!;
+      if (!p.social || quiet(now, p) || Number(counts.n) >= 2 ||
+          (counts.last !== null && now - Number(counts.last) < 14400000)) return { status: "suppressed" };
+    }
+    db.prepare("INSERT INTO notifications(id,kind,content,created) VALUES (?,?,?,?)")
+      .run(id, kind, content, now);
+    return { status: "queued" };
+  } finally { db.exec("COMMIT"); }
+}
+
+// One bridge drains this database. Keep the nonce stable across lost receipts
+// and restarts. Discord enforces nonces only for a limited window.
+export async function deliver(db: DatabaseSync, discord: Discord, now = Date.now()) {
+  const profile = db.prepare("SELECT binding FROM profile WHERE id=1").get()!;
+  const channel = JSON.parse(String(profile.binding))[2];
+  const p = settings(db);
+  const asleep = quiet(now, p);
+  const rows = db.prepare(`SELECT id,kind,content,created,attempts FROM notifications
+    WHERE sent IS NULL AND retry<=? AND (?=0 OR kind<>'task') ORDER BY rowid LIMIT 10`)
+    .all(now, Number(asleep));
+  let failed = false;
+  for (const row of rows) {
+    const id = String(row.id);
+    if (row.kind === "social" && (!p.social || asleep || now - Number(row.created) > 900000)) {
+      db.prepare("UPDATE notifications SET content=NULL,sent=? WHERE id=?").run(now, id);
+      continue;
+    }
+    const nonce = createHash("sha256").update(JSON.stringify([channel, id])).digest("hex").slice(0, 24);
+    try {
+      const receipt = await discord.send(channel, { ...body(String(row.content)), nonce, enforce_nonce: true });
+      if (!receipt.id) throw new Error("Missing receipt");
+      db.prepare("UPDATE notifications SET sent=?,receipt=?,content=NULL WHERE id=?").run(now, receipt.id, id);
+    } catch {
+      failed = true;
+      const retry = now + Math.min(300000, 5000 * 2 ** Number(row.attempts));
+      db.prepare("UPDATE notifications SET attempts=attempts+1,retry=? WHERE id=?").run(retry, id);
+    }
+  }
+  if (failed) throw new Error("Owner notification pending");
+}

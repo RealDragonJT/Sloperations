@@ -11,6 +11,7 @@ import { T3 } from "./t3.js";
 import { publisher } from "./publish.js";
 import { machines, Router } from "./routing.js";
 import { Fleet } from "./fleet.js";
+import { deliver, openStore, policy } from "./continuity.js";
 
 const log = (message: string) => console.log(message);
 
@@ -60,6 +61,10 @@ async function start() {
   const dm = await client.users.createDM(userId);
   if (dm.recipientId !== userId) throw new Error("DM recipient mismatch");
   const owner = { userId, dmChannelId: dm.id };
+  const file = join(state, "conversation.sqlite");
+  const project = setting("T3_PROJECT");
+  const store = process.env.COORDINATOR_TOOLS === "true"
+    ? openStore(file, project, { ...owner, project, bot: botId }, policy(process.env)) : undefined;
   const discord: Discord = {
     async send(channel, payload) {
       if (channel !== dm.id) throw new Error("Unexpected destination");
@@ -72,9 +77,10 @@ async function start() {
     },
   };
   let initialized = false;
-  const coordinator = new Coordinator(join(state, "conversation.sqlite"), {
+  const coordinator = new Coordinator(file, {
+    compact: !!store,
     eventsReady: () => initialized,
-    ...owner, project: setting("T3_PROJECT"), provider: setting("T3_PROVIDER"), model: setting("T3_MODEL"),
+    ...owner, project, provider: setting("T3_PROVIDER"), model: setting("T3_MODEL"),
   }, cli);
   const shareQuestions = process.env.SHARE_QUESTIONS === "true";
   const sources = new Map<string, Source>([
@@ -84,6 +90,16 @@ async function start() {
   let synced = false;
   let failures = 0;
   let stopping = false;
+  let delivery: Promise<void> | undefined;
+  let deliveryTimer: NodeJS.Timeout | undefined;
+  function drain() {
+    if (!store || stopping) return;
+    delivery = deliver(store, discord)
+      .catch(() => log("Coordinator DM delivery pending"))
+      .finally(() => {
+        if (!stopping) deliveryTimer = setTimeout(drain, 5000);
+      });
+  }
   let timer: NodeJS.Timeout;
   let routingTimer: NodeJS.Timeout | undefined;
   let routing: Promise<void> | undefined;
@@ -198,6 +214,9 @@ async function start() {
     stopping = true;
     clearTimeout(timer);
     clearTimeout(routingTimer);
+    clearTimeout(deliveryTimer);
+    await delivery;
+    store?.close();
     await routing;
     router?.close();
     await client.destroy();
@@ -206,6 +225,7 @@ async function start() {
   process.once("SIGTERM", () => void stop());
   process.once("SIGINT", () => void stop());
   log("Discord ready. Bot, guild and owner DM verified.");
+  drain();
   let tick;
   try { tick = enableRouting(); }
   catch { log("Discord routing disabled. Check fleet and routes."); }
