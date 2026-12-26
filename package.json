@@ -10,11 +10,15 @@
   "packageManager": "pnpm@11.1.0",
   "scripts": {
     "build": "tsc",
-    "test": "pnpm build && node --test dist/test/bridge.test.js",
+    "test": "pnpm build && node --test dist/test/bridge.test.js dist/test/live.test.js",
+    "start": "node dist/src/live.js",
     "demo": "pnpm build && node dist/src/demo.js"
   },
   "devDependencies": {
     "@types/node": "22.14.0",
     "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "discord.js": "14.29.0"
   }
 }
