@@ -10,7 +10,7 @@
   "packageManager": "pnpm@11.1.0",
   "scripts": {
     "build": "tsc",
-    "test": "pnpm build && node --test dist/test/bridge.test.js dist/test/live.test.js dist/test/provision.test.js dist/test/routing.test.js dist/test/panel.test.js dist/test/fleet.test.js",
+    "test": "pnpm build && node --test dist/test/bridge.test.js dist/test/live.test.js dist/test/provision.test.js dist/test/routing.test.js dist/test/panel.test.js dist/test/fleet.test.js dist/test/continuity.test.js",
     "setup:server": "node dist/src/setup-server.js",
     "start": "node dist/src/live.js",
     "demo": "pnpm build && node dist/src/demo.js"
@@ -20,6 +20,8 @@
     "typescript": "5.9.3"
   },
   "dependencies": {
-    "discord.js": "14.29.0"
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "discord.js": "14.29.0",
+    "zod": "4.6.7"
   }
 }

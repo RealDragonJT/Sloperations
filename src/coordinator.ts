@@ -4,6 +4,7 @@ import type { Cli } from "./host.js";
 import type { Question } from "./t3.js";
 
 export type CoordinatorConfig = Owner & {
+  compact?: boolean;
   eventsReady: () => boolean;
   project: string;
   provider: string;
@@ -27,6 +28,7 @@ export class Coordinator {
   constructor(path: string, private config: CoordinatorConfig, private run: Cli) {
     this.db = new DatabaseSync(path);
     this.db.exec(`
+      PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS conversation (
         owner TEXT, channel TEXT, project TEXT, thread TEXT, PRIMARY KEY(owner, channel, project)
       );
@@ -38,8 +40,10 @@ export class Coordinator {
     if (!isOwnerDM(this.config, event) || event.type !== 0 || event.message_reference) {
       return Promise.resolve();
     }
-    return this.turn(event.id, "Private DM from the authenticated owner. Reply directly in this conversation. " +
-      "The bridge delivers your final answer to Discord. Never send it separately.\n\n" + event.content, send);
+    const prefix = this.config.compact ? "[Owner DM · auto-reply]\n" :
+      "Private DM from the authenticated owner. Reply directly in this conversation. " +
+      "The bridge delivers your final answer to Discord. Never send it separately.\n\n";
+    return this.turn(event.id, prefix + event.content, send);
   }
 
   discuss(id: string, question: Question, send: (text: string) => Promise<void>) {
