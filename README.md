@@ -36,7 +36,7 @@ Use a dedicated bot and a dedicated T3 project for the coordinator. The account 
 | `T3_PROVIDER`, `T3_MODEL` | Installed provider instance ID and model ID |
 | `SHARE_QUESTIONS` | Optional. Set to `true` only if the owner can receive questions from every local project in Discord. |
 
-DM `!status` to check connectivity without running a model. A new text DM starts or resumes one persistent conversation. Use Discord's Reply action on a question to answer it. Quoted replies never start a new conversation. Files and audio are ignored.
+DM `!status` to check connectivity without running a model. New instructions wait for the first successful sync. If you message the bot before then, it asks you to resend once connected and never queues the original instruction. A new text DM starts or resumes one persistent conversation. Use Discord's Reply action on a question to answer it. Quoted replies never start a new conversation. Files and audio are ignored.
 
 **Trust boundary.** Anyone controlling the configured Discord account can give instructions to a real agent with the project's permissions. Protect that account, restrict the project and set coordinator instructions there. The local adapter issues temporary T3 sessions with orchestration read and operate scopes. It uses the host CLI for chat and sends polling and question requests only to loopback. DMs and replies are retained in Discord and T3. If the first launch loses its receipt, inspect the dedicated project before recovering the conversation mapping. Never blindly replay a task.
 

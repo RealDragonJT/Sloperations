@@ -7,8 +7,34 @@ import { Coordinator } from "../src/coordinator.js";
 import { localMcp, type Cli } from "../src/host.js";
 import { T3 } from "../src/t3.js";
 
-const config = { userId: "owner", dmChannelId: "private", project: "space", provider: "provider", model: "model" };
+const config = { userId: "owner", dmChannelId: "private", project: "space", provider: "provider", model: "model",
+  eventsReady: () => true };
 const message = { id: "one", type: 0, author: { id: config.userId }, channel_id: config.dmChannelId, content: "hi" };
+
+test("startup and failed initial sync cannot launch work before event tracking is ready", async () => {
+  let initialized = false;
+  let launches = 0;
+  const replies: string[] = [];
+  const send = async (text: string) => { replies.push(text); };
+  const settings = { ...config, eventsReady: () => initialized };
+  const coordinator = new Coordinator(":memory:", settings, async () => {
+    launches++;
+    return JSON.stringify({ threadId: "chat", status: "completed", reply: "hello" });
+  });
+  try {
+    await coordinator.receive(message, send);
+    await coordinator.receive({ ...message, id: "retry" }, send);
+    assert.equal(launches, 0);
+    assert.equal(replies.length, 2);
+    assert.match(replies[0]!, /sync/i);
+    initialized = true;
+    await coordinator.receive({ ...message, id: "new" }, send);
+    assert.equal(launches, 1);
+    assert.equal(replies.at(-1), "hello");
+  } finally {
+    await coordinator.close();
+  }
+});
 
 test("a private DM starts a single conversation and resumes across restarts", async () => {
   const root = mkdtempSync(join(tmpdir(), "conversation-"));

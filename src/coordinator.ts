@@ -3,6 +3,7 @@ import type { Message, Owner } from "./discord.js";
 import type { Cli } from "./host.js";
 
 export type CoordinatorConfig = Owner & {
+  eventsReady: () => boolean;
   project: string;
   provider: string;
   model: string;
@@ -35,6 +36,9 @@ export class Coordinator {
   receive(event: Event, send: (text: string) => Promise<void>) {
     if (!isOwnerDM(this.config, event) || event.type !== 0 || event.message_reference) {
       return Promise.resolve();
+    }
+    if (!this.config.eventsReady()) {
+      return send("T3 is still syncing. I didn't start anything. Check !status, then resend your message.");
     }
     const result = this.queue.then(async () => {
       const { userId, dmChannelId, project, provider, model } = this.config;

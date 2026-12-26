@@ -63,7 +63,9 @@ async function start() {
       await client.rest.patch(Routes.channelMessage(dm.id, id), { body: payload });
     },
   };
+  let initialized = false;
   const coordinator = new Coordinator(join(state, "conversation.sqlite"), {
+    eventsReady: () => initialized,
     ...owner, project: setting("T3_PROJECT"), provider: setting("T3_PROVIDER"), model: setting("T3_MODEL"),
   }, cli);
   const shareQuestions = process.env.SHARE_QUESTIONS === "true";
@@ -78,6 +80,8 @@ async function start() {
     let delay = 15_000;
     try {
       const result = await bridge.sync(machine);
+      // Only the first successful sync is required. Later retries resume saved cursors.
+      initialized = true;
       if (!synced) log("T3 event sync healthy");
       if (result.truncated) log("T3 event history gap. Check pending requests in T3.");
       synced = true;
