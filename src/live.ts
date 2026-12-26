@@ -1,7 +1,9 @@
 import { existsSync, readFileSync, mkdirSync, realpathSync } from "node:fs";
 import { basename, join } from "node:path";
 import { Client, Events, GatewayIntentBits, Routes } from "discord.js";
-import { Bridge } from "./bridge.js";
+import { Bridge, type Source } from "./bridge.js";
+import { Panels } from "./panel.js";
+import { onControl } from "./interactions.js";
 import { Coordinator, isOwnerDM } from "./coordinator.js";
 import { body, type Discord, type Message } from "./discord.js";
 import { cli, localMcp } from "./host.js";
@@ -32,7 +34,9 @@ async function start() {
   const botId = discordId("DISCORD_BOT_ID");
   const guild = discordId("DISCORD_GUILD_ID");
   const machine = setting("MACHINE_ALIAS");
-  const call = localMcp(Number(setting("T3_PORT")));
+  const grant = process.env.T3_ANSWER_TOKEN_FILE;
+  const call = localMcp(Number(setting("T3_PORT")), cli, fetch,
+    grant ? readFileSync(grant, "utf8").trim() : undefined);
   const t3 = new T3(call);
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.DirectMessages],
@@ -72,7 +76,7 @@ async function start() {
     ...owner, project: setting("T3_PROJECT"), provider: setting("T3_PROVIDER"), model: setting("T3_MODEL"),
   }, cli);
   const shareQuestions = process.env.SHARE_QUESTIONS === "true";
-  const sources = new Map([
+  const sources = new Map<string, Source>([
     [machine, { t3, shareQuestions }],
   ]);
   const bridge = new Bridge(join(state, "events.sqlite"), owner, discord, sources);
@@ -87,15 +91,22 @@ async function start() {
     const file = join(state, "fleet.json");
     if (!existsSync(file)) return;
     const fleet = machines(JSON.parse(readFileSync(file, "utf8")), machine);
-    const publish = publisher(client.rest, { guildId: guild, botId, ownerId: userId },
-      JSON.parse(readFileSync(join(state, "routes.json"), "utf8")));
-    const worker = router = new Router(join(state, "routing.sqlite"), publish,
-      JSON.stringify([guild, botId, userId]));
+    const target = { guildId: guild, botId, ownerId: userId };
+    const manifest = JSON.parse(readFileSync(join(state, "routes.json"), "utf8"));
+    const publish = publisher(client.rest, target, manifest);
+    const configured = new Map<string, Source>();
     for (const m of fleet) {
-      if (m.alias !== machine) sources.set(m.alias, {
-        t3: new T3(call, m.environmentId), shareQuestions: m.shareQuestions === true,
+      const local = m.alias === machine;
+      const api = local ? t3 : new T3(call, m.environmentId);
+      configured.set(m.alias, {
+        t3: api, shareQuestions: local ? shareQuestions : m.shareQuestions === true,
+        panels: m.questionChannels && new Panels(client.rest, target, manifest, m, api,
+          local ? setting("T3_PROJECT") : undefined),
       });
     }
+    const worker = router = new Router(join(state, "routing.sqlite"), publish,
+      JSON.stringify([guild, botId, userId]), (alias, thread) => bridge.questionUrl(alias, thread));
+    for (const [alias, source] of configured) sources.set(alias, source);
     worker.online(machine, fleet.length, basename(realpathSync(".")));
     let healthy: boolean | undefined;
     async function tick() {
@@ -109,7 +120,7 @@ async function start() {
       }
       if (!stopping) routingTimer = setTimeout(() => { routing = tick(); }, 20_000);
     }
-    routing = tick();
+    return tick;
   }
   const poll = async () => {
     let delay = 15_000;
@@ -151,6 +162,11 @@ async function start() {
     }
     await coordinator.receive(event, send);
   }
+  client.on(Events.InteractionCreate, event => {
+    if (stopping) return;
+    void onControl(event, { guildId: guild, botId, ownerId: userId }, bridge, coordinator, send)
+      .catch(() => log("Discord question interaction failed. Check T3 before retrying."));
+  });
   client.on(Events.Raw, packet => {
     if (packet.t !== "MESSAGE_CREATE") return;
     void handle(packet.d).catch(() => {
@@ -171,11 +187,11 @@ async function start() {
   process.once("SIGTERM", () => void stop());
   process.once("SIGINT", () => void stop());
   log("Discord ready. Bot, guild and owner DM verified.");
+  let tick;
+  try { tick = enableRouting(); }
+  catch { log("Discord routing disabled. Check fleet and routes."); }
   await poll();
-  if (!stopping) {
-    try { enableRouting(); }
-    catch { log("Discord routing disabled. Check fleet and routes."); }
-  }
+  if (!stopping && tick) routing = tick();
 }
 
 start().catch(() => {

@@ -2,9 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { answer, body, ownerReply, prompt, type Discord, type Message, type Owner } from "./discord.js";
 import { Ledger, type Ticket } from "./ledger.js";
 import { ResponseDenied, type Input, type Question, type T3 } from "./t3.js";
+import type { Action, Panels } from "./panel.js";
 
 export type Source = {
   t3: T3;
+  panels?: Panels;
   // Only enable for sources whose question text may be disclosed to Discord.
   shareQuestions?: boolean;
 };
@@ -87,12 +89,22 @@ export class Bridge {
     if (failed.length) throw new AggregateError(failed, "Some notifications need retry");
   }
 
+  questionUrl(machine: string, thread: string) {
+    const t = this.ledger.active(machine).find(t => t.threadId === thread && t.panel && t.state === "open");
+    return t && this.sources.get(machine)?.panels?.link(t);
+  }
+
+  private async replace(t: Ticket, reason: string) {
+    const content = t.machine + " · " + reason;
+    if (!t.panel) return this.discord.edit(this.owner.dmChannelId, t.messageId!, body(content));
+    const panels = this.sources.get(t.machine)?.panels;
+    if (!panels) throw new Error("Panel route unavailable");
+    await panels.close(t, content);
+  }
+
   private async finish(t: Ticket) {
     this.ledger.mark(t, "closed");
-    if (t.messageId) {
-      await this.discord.edit(this.owner.dmChannelId, t.messageId,
-        body(t.machine + " · Closed in T3. No further reply needed."));
-    }
+    if (t.messageId) await this.replace(t, t.panel ? "Resolved in T3." : "Closed in T3. No further reply needed.");
     this.ledger.mark(t, "done");
   }
 
@@ -110,6 +122,18 @@ export class Bridge {
     if (t.state !== "queued") return;
     const q = t.kind === "user_input" && source.shareQuestions === true
       ? await source.t3.read(t) : null;
+    if (q && source.panels) {
+      const hash = fingerprint(q);
+      const data = await source.panels.prepare(t, q, hash);
+      if (data && (!t.panel || t.panel === data.panel)) {
+        this.ledger.pinPanel(t, data.panel);
+        const id = await source.panels.post(t, data);
+        this.ledger.delivered(t, id, hash);
+        return;
+      }
+    }
+    // A lost receipt must never route a changed question to a second destination.
+    if (t.panel) throw new Error("Question route or prompt changed");
     const preview = q && prompt(t.machine, q);
     const fallback = t.kind === "approval" ? "Review a permission request in T3."
       : "Open T3 to answer a question.";
@@ -127,19 +151,27 @@ export class Bridge {
 
   private async localOnly(t: Ticket, reason = "Check this request in T3 before continuing.") {
     this.ledger.mark(t, "uncertain");
-    await this.discord.edit(this.owner.dmChannelId, t.messageId!,
-      body(t.machine + " · " + reason));
+    await this.replace(t, reason);
     this.ledger.mark(t, "local");
   }
 
   reply(event: Message) {
+    const reply = ownerReply(this.owner, event);
+    if (!reply) return Promise.resolve("ignored" as const);
+    return this.respond(reply.messageId, reply.text);
+  }
+
+  interact(action: Action) {
+    return this.respond(action.message, "", action);
+  }
+
+  private respond(messageId: string, text: string, action?: Action) {
     return this.serial(async () => {
-      const reply = ownerReply(this.owner, event);
-      if (!reply) return "ignored";
-      const t = this.ledger.lookup(reply.messageId);
+      const t = this.ledger.lookup(messageId);
       if (!t || t.kind !== "user_input" || t.state !== "open") return "ignored";
       const source = this.sources.get(t.machine);
       if (source?.shareQuestions !== true) return "ignored";
+      if (action ? !t.panel || !await source.panels?.authorize(t, action) : t.panel) return "ignored";
       if (!await source.t3.isPending(t)) {
         await this.finish(t);
         return "closed";
@@ -149,7 +181,12 @@ export class Bridge {
         await this.localOnly(t);
         return "changed";
       }
-      const value = answer(q, reply.text);
+      if (action?.action === "discuss") {
+        return { question: q, link: source.panels!.link(t)! };
+      }
+      const pick = action?.action.match(/^pick-(\d{1,2})$/);
+      const value = !action ? answer(q, text) : pick ? q.options[Number(pick[1])]?.label
+        : action.action === "submit" && q.allowCustomAnswer ? action.text?.trim() : null;
       if (!value) return "invalid";
       // Commit the claim before dispatch. A timeout can mean the answer landed.
       // Never replay it or fall back to a general thread message.
