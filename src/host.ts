@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { ResponseDenied, type Call } from "./t3.js";
+import { metadataOnly, ResponseDenied, type Call } from "./t3.js";
 
 export type Cli = (args: string[], input?: string) => Promise<string>;
 
@@ -32,8 +32,16 @@ export function localMcp(port: number, run: Cli = cli, request = fetch, answerTo
     if (method === "events/poll"
         ? name !== "thread.needs_input" && name !== "thread.input_resolved"
         : method !== "tools/call" || typeof name !== "string" || !["t3_pending_request", "t3_thread_list",
-          "t3_project_list", "t3_environment_links"].includes(name)) {
+          "t3_project_list", "t3_environment_links", "t3_thread_read"].includes(name)) {
       throw new Error("Unsupported MCP operation");
+    }
+    if (name === "t3_thread_read") {
+      const args = "arguments" in params && params.arguments as Record<string, unknown>;
+      if (!args || typeof args.threadId !== "string" ||
+          Object.entries(metadataOnly).some(([k, value]) => args[k] !== value) ||
+          Object.keys(args).some(k => !["environmentId", "threadId"].includes(k) && !Object.hasOwn(metadataOnly, k))) {
+        throw new Error("Expected a metadata-only read");
+      }
     }
     const answering = name === "t3_pending_request" && "arguments" in params &&
       (params.arguments as { action?: string })?.action === "respond";

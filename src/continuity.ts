@@ -41,6 +41,12 @@ export function openStore(file: string, project: string, profile?: Profile, sett
         CREATE TABLE IF NOT EXISTS assignments (
           id TEXT PRIMARY KEY, target TEXT, summary TEXT, state TEXT, updated INTEGER
         );
+        CREATE TABLE IF NOT EXISTS handoffs (
+          id TEXT PRIMARY KEY, environmentId TEXT NOT NULL, threadId TEXT NOT NULL, runId TEXT NOT NULL,
+          notify INTEGER NOT NULL, checked INTEGER, outcome TEXT,
+          UNIQUE(environmentId,threadId,runId)
+        );
+        CREATE INDEX IF NOT EXISTS handoffs_pending ON handoffs(checked) WHERE outcome IS NULL;
         CREATE TABLE IF NOT EXISTS notifications (
           id TEXT PRIMARY KEY, kind TEXT, content TEXT, created INTEGER, sent INTEGER,
           receipt TEXT, attempts INTEGER DEFAULT 0, retry INTEGER DEFAULT 0
@@ -88,6 +94,8 @@ export function enqueue(db: DatabaseSync, id: string, kind: Kind, content: strin
     const prior = db.prepare("SELECT sent,receipt FROM notifications WHERE id=?").get(id);
     if (prior) return { status: prior.sent === null ? "queued" : prior.receipt ? "delivered" : "suppressed",
       duplicate: true };
+    const handoff = db.prepare("SELECT notify FROM handoffs WHERE id=?").get(id);
+    if (handoff && (!handoff.notify || kind !== "task")) return { status: "suppressed" };
     if (kind === "social" && !socialAllowed(db, now, settings(db), true)) return { status: "suppressed" };
     db.prepare("INSERT INTO notifications(id,kind,content,created) VALUES (?,?,?,?)")
       .run(id, kind, content, now);

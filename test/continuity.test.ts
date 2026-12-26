@@ -10,6 +10,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { deliver, enqueue, openStore, policy } from "../src/continuity.js";
 import { Coordinator } from "../src/coordinator.js";
+import { reconcile } from "../src/handoffs.js";
 import type { Discord } from "../src/discord.js";
 
 const profile = { project: "test", bot: "bot", userId: "owner", dmChannelId: "private" };
@@ -73,6 +74,19 @@ test("real stdio tools persist corrections, journal, assignments and wake receip
   assert.ok((await again("delivery_status", { id: wake.id })).sent);
   assert.equal((await call("notify_owner", wake)).status, "delivered");
   assert.equal(bridge.prepare("SELECT content FROM notifications").get()?.content, null);
+  const handoff = { ...task, id: "run:thread:worker:ordinal:9", target: "[Build](t3-thread://v2/workstation/worker)" };
+  assert.deepEqual(await call("task_record", handoff), { saved: true, tracked: true });
+  const [stored] = await again("tracked_tasks", {});
+  assert.equal(stored.runId, handoff.id);
+  assert.equal(stored.environmentId, "workstation");
+  await reconcile(bridge, new Map([["workstation", {
+    async runOutcome() { return { status: "completed" as const, ended: Date.now() - 100000 }; },
+  }]]));
+  assert.deepEqual(await again("tracked_tasks", {}), []);
+  const [closed] = await again("tracked_tasks", { id: handoff.id });
+  assert.equal(closed.outcome, "completed");
+  assert.equal((await call("notify_owner", { id: handoff.id, kind: "task", content: "Done" })).duplicate, true);
+  assert.equal((await again("delivery_status", { id: handoff.id })).status, "queued");
 });
 
 test("unknown profiles, existing conversation mismatch and cross-project access fail closed", t => {

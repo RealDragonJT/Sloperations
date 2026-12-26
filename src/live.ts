@@ -12,6 +12,7 @@ import { publisher } from "./publish.js";
 import { machines, Router } from "./routing.js";
 import { Fleet } from "./fleet.js";
 import { deliver, openStore, policy } from "./continuity.js";
+import { reconcile } from "./handoffs.js";
 
 const log = (message: string) => console.log(message);
 
@@ -92,6 +93,16 @@ async function start() {
   let stopping = false;
   let delivery: Promise<void> | undefined;
   let deliveryTimer: NodeJS.Timeout | undefined;
+  let recovery: Promise<void> | undefined;
+  let recoveryTimer: NodeJS.Timeout | undefined;
+  function recover(apis: ReadonlyMap<string, T3>) {
+    if (!store || stopping) return;
+    recovery = reconcile(store, apis)
+      .catch(() => log("Coordinator handoff checks pending"))
+      .finally(() => {
+        if (!stopping) recoveryTimer = setTimeout(() => recover(apis), 30000);
+      });
+  }
   function drain() {
     if (!store || stopping) return;
     delivery = deliver(store, discord)
@@ -108,13 +119,18 @@ async function start() {
     const file = join(state, "fleet.json");
     if (!existsSync(file)) return;
     const fleet = machines(JSON.parse(readFileSync(file, "utf8")), machine);
+    // Private recovery depends only on explicitly configured sources.
+    // Project webhooks and status-only discovery are independent.
+    const apis = new Map(fleet.map(m => [m.environmentId,
+      m.alias === machine ? t3 : new T3(call, m.environmentId)]));
+    recover(apis);
     const target = { guildId: guild, botId, ownerId: userId };
     const manifest = JSON.parse(readFileSync(join(state, "routes.json"), "utf8"));
     const publish = publisher(client.rest, target, manifest);
     const configured = new Map<string, Source>();
     for (const m of fleet) {
       const local = m.alias === machine;
-      const api = local ? t3 : new T3(call, m.environmentId);
+      const api = apis.get(m.environmentId)!;
       configured.set(m.alias, {
         t3: api, shareQuestions: local ? shareQuestions : m.shareQuestions === true,
         panels: m.questionChannels && new Panels(client.rest, target, manifest, m, api,
@@ -215,7 +231,8 @@ async function start() {
     clearTimeout(timer);
     clearTimeout(routingTimer);
     clearTimeout(deliveryTimer);
-    await delivery;
+    clearTimeout(recoveryTimer);
+    await Promise.all([delivery, recovery]);
     store?.close();
     await routing;
     router?.close();
