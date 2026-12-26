@@ -1,0 +1,135 @@
+import { createHash } from "node:crypto";
+import { answer, body, ownerReply, prompt, type Discord, type Message, type Owner } from "./discord.js";
+import { Ledger, type Ticket } from "./ledger.js";
+import type { Question, T3 } from "./t3.js";
+
+export type Source = {
+  t3: T3;
+  // Only enable for sources whose question text may be disclosed to Discord.
+  shareQuestions?: boolean;
+};
+
+function fingerprint(q: Question) {
+  return createHash("sha256").update(JSON.stringify(q)).digest("hex");
+}
+
+export class Bridge {
+  private readonly ledger: Ledger;
+  private queue = Promise.resolve();
+
+  constructor(path: string, private readonly owner: Owner, private readonly discord: Discord,
+              private readonly sources: ReadonlyMap<string, Source>) {
+    for (const name of sources.keys()) {
+      if (!/^[a-z0-9_-]{1,64}$/i.test(name)) throw new Error("Use a stable machine alias");
+    }
+    this.ledger = new Ledger(path, owner);
+  }
+
+  private serial<T>(work: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(work);
+    this.queue = result.then(() => {}, () => {});
+    return result;
+  }
+
+  // One bounded page per stream. Call again immediately when more is true.
+  sync(machine: string) {
+    return this.serial(async () => {
+      const source = this.sources.get(machine);
+      if (!source) throw new Error("Unknown machine");
+      let more = false;
+      for (const topic of ["thread.needs_input", "thread.input_resolved"] as const) {
+        const page = await source.t3.poll(topic, this.ledger.cursor(machine, topic));
+        this.ledger.savePage(machine, topic, page);
+        more ||= page.hasMore;
+      }
+      const failed: unknown[] = [];
+      for (const ticket of this.ledger.active(machine)) {
+        try {
+          await this.refresh(source, ticket);
+        } catch (error) {
+          failed.push(error);
+        }
+      }
+      if (failed.length) throw new AggregateError(failed, "Some notifications need retry");
+      // Report a checkpointed gap only once the caller can receive a successful result.
+      return { more, truncated: this.ledger.takeGap(machine) };
+    });
+  }
+
+  private async finish(t: Ticket) {
+    this.ledger.mark(t, "closed");
+    if (t.messageId) {
+      await this.discord.edit(this.owner.dmChannelId, t.messageId,
+        body(t.machine + " · Closed in T3. No further reply needed."));
+    }
+    this.ledger.mark(t, "done");
+  }
+
+  private async refresh(source: Source, t: Ticket) {
+    if (t.state === "closed") return this.finish(t);
+    // The pending tool excludes approvals and non-question elicitations.
+    if (t.kind === "user_input" && !await source.t3.isPending(t)) {
+      return this.finish(t);
+    }
+    if (t.state === "uncertain") {
+      await this.localOnly(t);
+      return;
+    }
+    if (t.state === "open" && source.shareQuestions !== true) return this.localOnly(t);
+    if (t.state !== "queued") return;
+    const q = t.kind === "user_input" && source.shareQuestions === true
+      ? await source.t3.read(t) : null;
+    const preview = q && prompt(t.machine, q);
+    const fallback = t.kind === "approval" ? "Review a permission request in T3."
+      : "Open T3 to answer a question.";
+    const content = preview ?? t.machine + " · " + fallback;
+    const sent = await this.discord.send(this.owner.dmChannelId, {
+      ...body(content), nonce: t.nonce, enforce_nonce: true,
+    });
+    // A retry with the same nonce can return the original DM after a prompt change.
+    if (sent.content !== content) {
+      this.ledger.delivered(t, sent.id, null);
+      return this.localOnly({ ...t, messageId: sent.id });
+    }
+    this.ledger.delivered(t, sent.id, q && preview ? fingerprint(q) : null);
+  }
+
+  private async localOnly(t: Ticket) {
+    this.ledger.mark(t, "uncertain");
+    await this.discord.edit(this.owner.dmChannelId, t.messageId!,
+      body(t.machine + " · Check this request in T3 before continuing."));
+    this.ledger.mark(t, "local");
+  }
+
+  reply(event: Message) {
+    return this.serial(async () => {
+      const reply = ownerReply(this.owner, event);
+      if (!reply) return "ignored";
+      const t = this.ledger.lookup(reply.messageId);
+      if (!t || t.kind !== "user_input" || t.state !== "open") return "ignored";
+      const source = this.sources.get(t.machine);
+      if (source?.shareQuestions !== true) return "ignored";
+      if (!await source.t3.isPending(t)) {
+        await this.finish(t);
+        return "closed";
+      }
+      const q = await source.t3.read(t);
+      if (!q || fingerprint(q) !== t.fingerprint) {
+        await this.localOnly(t);
+        return "changed";
+      }
+      const value = answer(q, reply.text);
+      if (!value) return "invalid";
+      // Commit the claim before dispatch. A timeout can mean the answer landed.
+      // Never replay it or fall back to a general thread message.
+      this.ledger.mark(t, "uncertain");
+      await source.t3.respond(t, q, value);
+      await this.finish(t);
+      return "accepted";
+    });
+  }
+
+  close() {
+    return this.serial(async () => this.ledger.close());
+  }
+}

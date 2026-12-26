@@ -1,0 +1,20 @@
+{
+  "name": "sloperations",
+  "version": "0.1.0-dev",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "packageManager": "pnpm@11.1.0",
+  "scripts": {
+    "build": "tsc",
+    "test": "pnpm build && node --test dist/test/bridge.test.js",
+    "demo": "pnpm build && node dist/src/demo.js"
+  },
+  "devDependencies": {
+    "@types/node": "22.14.0",
+    "typescript": "5.9.3"
+  }
+}
