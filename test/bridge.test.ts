@@ -53,6 +53,18 @@ test("a reply targets one exact request and competing replies cannot dispatch tw
   assert.match(inbox.messages.get("1")!.content, /Closed/);
 });
 
+test("custom numeric replies preserve the text unless they select a listed option", async t => {
+  const { app, machine, sync } = await setup(t);
+  machine.questions = [{ ...question, allowCustomAnswer: true }];
+  machine.ask();
+  await sync();
+  assert.equal(await app.bridge.reply(reply("1", "42")), "accepted");
+  machine.ask({ ...ticket, requestId: "another" });
+  await sync();
+  assert.equal(await app.bridge.reply(reply("2", "2")), "accepted");
+  assert.deepEqual(machine.answers, [{ format: "42" }, { format: "JSON" }]);
+});
+
 test("same thread and request IDs from two machines remain isolated", async t => {
   const { app, machine, other, inbox, sync } = await setup(t);
   machine.ask();
@@ -235,6 +247,21 @@ test("a failure before dispatch leaves the answer to the user in T3", async t =>
   assert.match(inbox.messages.get("1")!.content, /Check this request/);
   assert.equal(await app.bridge.reply(reply("1", "2")), "ignored");
   assert.deepEqual(machine.answers, []);
+});
+
+test("a history gap survives delivery failure and restart until the next successful sync", async t => {
+  const { app, machine, inbox, sync, restart } = await setup(t);
+  machine.ask();
+  machine.truncated = true;
+  inbox.loseReceipt = true;
+  await assert.rejects(sync(), AggregateError);
+  machine.truncated = false;
+  inbox.loseReceipt = false;
+  await restart();
+  assert.equal((await app.bridge.sync("second")).truncated, false);
+  assert.equal((await sync()).truncated, true);
+  assert.equal((await sync()).truncated, false);
+  assert.equal(inbox.messages.size, 1);
 });
 
 test("malformed pages fail before checkpointing, and history gaps are surfaced", async t => {

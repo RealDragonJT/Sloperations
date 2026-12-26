@@ -50,7 +50,8 @@ export function prompt(machine: string, q: Question) {
 
 export function answer(q: Question, text: string) {
   if (q.options.length && /^[0-9]+$/.test(text)) {
-    return q.options[Number(text) - 1]?.label ?? null;
+    const choice = q.options[Number(text) - 1];
+    if (choice) return choice.label;
   }
   return q.allowCustomAnswer ? text : null;
 }

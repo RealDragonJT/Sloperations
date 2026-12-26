@@ -25,6 +25,7 @@ export class Ledger {
       CREATE TABLE IF NOT EXISTS streams (
         machine TEXT, topic TEXT, cursor TEXT NOT NULL, PRIMARY KEY(machine, topic)
       );
+      CREATE TABLE IF NOT EXISTS pending_gaps (machine TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS tickets (
         machine TEXT, threadId TEXT, requestId TEXT, kind TEXT NOT NULL,
         nonce TEXT NOT NULL UNIQUE, messageId TEXT UNIQUE, fingerprint TEXT,
@@ -45,7 +46,7 @@ export class Ledger {
     return row ? String(row.cursor) : null;
   }
 
-  savePage(machine: string, topic: Topic, events: Input[], cursor: string) {
+  savePage(machine: string, topic: Topic, page: { events: Input[]; cursor: string; truncated: boolean }) {
     const resolved = topic === "thread.input_resolved";
     const insert = this.db.prepare(`
       INSERT INTO tickets (machine, threadId, requestId, kind, nonce, state)
@@ -55,16 +56,23 @@ export class Ledger {
     `);
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      for (const e of events) {
+      for (const e of page.events) {
         insert.run(machine, e.threadId, e.requestId, e.kind,
           randomBytes(12).toString("hex"), resolved ? "closed" : "queued");
       }
-      this.db.prepare("INSERT OR REPLACE INTO streams VALUES (?, ?, ?)").run(machine, topic, cursor);
+      if (page.truncated) {
+        this.db.prepare("INSERT OR IGNORE INTO pending_gaps VALUES (?)").run(machine);
+      }
+      this.db.prepare("INSERT OR REPLACE INTO streams VALUES (?, ?, ?)").run(machine, topic, page.cursor);
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  takeGap(machine: string) {
+    return this.db.prepare("DELETE FROM pending_gaps WHERE machine=?").run(machine).changes > 0;
   }
 
   active(machine: string) {

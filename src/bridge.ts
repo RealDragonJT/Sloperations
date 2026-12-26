@@ -37,12 +37,10 @@ export class Bridge {
       const source = this.sources.get(machine);
       if (!source) throw new Error("Unknown machine");
       let more = false;
-      let truncated = false;
       for (const topic of ["thread.needs_input", "thread.input_resolved"] as const) {
         const page = await source.t3.poll(topic, this.ledger.cursor(machine, topic));
-        this.ledger.savePage(machine, topic, page.events, page.cursor);
+        this.ledger.savePage(machine, topic, page);
         more ||= page.hasMore;
-        truncated ||= page.truncated;
       }
       const failed: unknown[] = [];
       for (const ticket of this.ledger.active(machine)) {
@@ -53,7 +51,8 @@ export class Bridge {
         }
       }
       if (failed.length) throw new AggregateError(failed, "Some notifications need retry");
-      return { more, truncated };
+      // Report a checkpointed gap only once the caller can receive a successful result.
+      return { more, truncated: this.ledger.takeGap(machine) };
     });
   }
 

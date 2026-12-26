@@ -32,7 +32,7 @@ Node 22 may print an experimental warning for its built-in SQLite module.
 - Notifications are generic by default. The demo opts into sharing synthetic questions. Enabling `shareQuestions` permits the entire text and choices of supported questions from that source to reach Discord. There is no automatic secret detection. Keep sensitive sources generic.
 - Permission approvals always stay in T3. Complex forms, oversized questions and changed prompts also require the original thread. The bridge supports single text questions and simple numbered choices.
 - Keep instance configuration, personalities, credentials and databases outside the checkout. The ledger retains routing IDs, cursors, delivery state and prompt fingerprints. Treat it as private even though it omits raw questions and answers.
-- Use one worker per database and a stable alias per T3 connection. The first poll starts from now. If history was truncated, the caller must handle the reported gap. Pending checks can reconcile known questions, but cannot discover every missed event.
+- Use one worker per database and a stable alias per T3 connection. The first poll starts from now. If history was truncated, the ledger keeps the warning across failures and restarts until the next successful sync for that machine. The caller must handle `truncated: true` on that result. Pending checks can reconcile known questions, but cannot discover every missed event.
 - Discord nonce retries have a [limited deduplication window](https://docs.discord.com/developers/resources/message#create-message). A lost receipt can leave an orphan DM. The bridge ignores replies to unknown message IDs.
 
 ## Next milestones
