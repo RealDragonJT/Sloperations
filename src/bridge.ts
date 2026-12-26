@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { answer, body, ownerReply, prompt, type Discord, type Message, type Owner } from "./discord.js";
 import { Ledger, type Ticket } from "./ledger.js";
-import type { Question, T3 } from "./t3.js";
+import { ResponseDenied, type Input, type Question, type T3 } from "./t3.js";
 
 export type Source = {
   t3: T3;
@@ -42,18 +42,49 @@ export class Bridge {
         this.ledger.savePage(machine, topic, page);
         more ||= page.hasMore;
       }
-      const failed: unknown[] = [];
-      for (const ticket of this.ledger.active(machine)) {
-        try {
-          await this.refresh(source, ticket);
-        } catch (error) {
-          failed.push(error);
-        }
-      }
-      if (failed.length) throw new AggregateError(failed, "Some notifications need retry");
+      await this.refreshAll(machine, source);
       // Report a checkpointed gap only once the caller can receive a successful result.
       return { more, truncated: this.ledger.takeGap(machine) };
     });
+  }
+
+  // A linked host exposes pending requests through tools, without a remote event cursor.
+  reconcile(machine: string, pending: Input[]) {
+    return this.serial(async () => {
+      const source = this.sources.get(machine);
+      if (!source) throw new Error("Unknown machine");
+      // Linked approvals have no request ID. Reuse the ledger ID only during
+      // one uninterrupted wait, including restarts and failed delivery retries.
+      const approvals = this.ledger.active(machine).filter(t => t.kind === "approval" && t.state !== "closed");
+      const events = pending.map(p => {
+        if (p.kind !== "approval") return p;
+        const prefix = "episode/" + encodeURIComponent(p.requestId) + "/";
+        const existing = approvals.find(t => t.threadId === p.threadId &&
+          (t.requestId === p.requestId || t.requestId.startsWith(prefix)));
+        return { ...p, requestId: existing?.requestId ?? prefix + randomUUID() };
+      });
+      for (const t of approvals) {
+        if (!events.some(p => p.threadId === t.threadId && p.requestId === t.requestId)) {
+          this.ledger.mark(t, "closed");
+        }
+      }
+      this.ledger.savePage(machine, "thread.needs_input", {
+        events, cursor: "snapshot", truncated: false,
+      });
+      await this.refreshAll(machine, source);
+    });
+  }
+
+  private async refreshAll(machine: string, source: Source) {
+    const failed: unknown[] = [];
+    for (const ticket of this.ledger.active(machine)) {
+      try {
+        await this.refresh(source, ticket);
+      } catch (error) {
+        failed.push(error);
+      }
+    }
+    if (failed.length) throw new AggregateError(failed, "Some notifications need retry");
   }
 
   private async finish(t: Ticket) {
@@ -94,10 +125,10 @@ export class Bridge {
     this.ledger.delivered(t, sent.id, q && preview ? fingerprint(q) : null);
   }
 
-  private async localOnly(t: Ticket) {
+  private async localOnly(t: Ticket, reason = "Check this request in T3 before continuing.") {
     this.ledger.mark(t, "uncertain");
     await this.discord.edit(this.owner.dmChannelId, t.messageId!,
-      body(t.machine + " · Check this request in T3 before continuing."));
+      body(t.machine + " · " + reason));
     this.ledger.mark(t, "local");
   }
 
@@ -123,7 +154,13 @@ export class Bridge {
       // Commit the claim before dispatch. A timeout can mean the answer landed.
       // Never replay it or fall back to a general thread message.
       this.ledger.mark(t, "uncertain");
-      await source.t3.respond(t, q, value);
+      try {
+        await source.t3.respond(t, q, value);
+      } catch (error) {
+        if (!(error instanceof ResponseDenied)) throw error;
+        await this.localOnly(t, "The bridge lacks access to answer this thread. Answer in T3.");
+        return "denied";
+      }
       await this.finish(t);
       return "accepted";
     });

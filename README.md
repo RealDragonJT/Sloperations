@@ -2,7 +2,7 @@
 
 A self-hosted Discord bridge for [T3 Code](https://github.com/t3dotgg/t3code). When a coding agent needs a decision, the goal is to answer from the original thread or a Discord DM, whichever is closer.
 
-**Early prototype.** Try the offline simulator or run a private Discord bot on a single T3 host. The live adapter listens for owner DMs and polls the local T3 server. Server chat is disabled.
+**Early prototype.** Try the offline simulator or run a private Discord bot on one T3 host. The live adapter listens for owner DMs and can publish status cards for local and linked environments. Server chat is disabled.
 
 ## Try it offline
 
@@ -61,11 +61,31 @@ After building, run `pnpm setup:server` with the same private environment as the
 
 The command creates private categories and text channels for operations, infrastructure, projects and the coordinator. The owner, bot and server administrators can see them. Existing unrelated channels stay intact. Rerun after a partial failure to add missing resources. Permission drift or ambiguous matches require manual review. It never deletes channels or rewrites their permissions.
 
-One webhook per event destination can use different sender names. Setup verifies the result and saves channel IDs, webhook IDs and configured names in private `routes.json` without webhook tokens. This prepares routing only. The DM service does not yet publish server events or accept server commands.
+One webhook per event destination can use different sender names. Setup verifies the result and saves channel IDs, webhook IDs and configured names in private `routes.json` without webhook tokens. Setup alone enables no posts.
+
+## Enable private event routing
+
+After setup, create `fleet.json` in the private state directory and restart the service. Omit this file for DM-only mode. Include one entry matching `MACHINE_ALIAS` and use the real T3 environment IDs for links. Every other entry requires an existing T3 link from this host. Keep aliases stable and unique across environments, including retired ones.
+
+```json
+[
+  { "alias": "host", "environmentId": "HOST_ID", "projects": { "PROJECT_ID": "maintenance" } },
+  { "alias": "workstation", "environmentId": "LINKED_ID", "shareQuestions": false,
+    "projects": { "OTHER_PROJECT_ID": "example" }, "threads": { "THREAD_ID": "example" } }
+]
+```
+
+Thread mappings override project mappings. Use provisioned channel slugs. Unmapped runs go to `miscellaneous`. Webhook identities use the configured `codex`, `claude`, `antigravity`, `agent`, `coordinator` or `system` names. Every send and edit rechecks the server owner, private channel permissions, bot-owned webhook and destination. Administrators can see cards, including T3 links and routing labels. Cards omit titles, prompts, answers and agent output. The local coordinator project is excluded.
+
+- Each scan updates the project and active cards in place. Waiting requests appear in `needs-attention`. Final successes and failures get separate posts. Use the owner's DMs or T3 to respond. Linked questions stay generic unless that source opts in to `shareQuestions`. Approval requests always require T3.
+- Machine status changes after three consecutive scan failures and on recovery. The activity log shows routing startup. When the working directory is named with a full Git commit hash, the bridge announces its own revision in `deployments`. External deployment systems and OS jobs need separate integrations.
+- Scans run about every 20 seconds. The first scan reads all pages to remember historical outcomes without posting them. Upgrading from a partial baseline requires one full scan too. T3 lists expose the latest run per thread. Rapid successive runs, changes during pagination or archived threads can hide intermediate states. A missing active run is marked inactive without guessing its outcome.
+- T3 checks both the bridge's own session and the environment link before accepting a reply. The CLI-issued MCP session can be capped at `approval-required` even on a full-access link. If T3 refuses the answer, respond in T3. The bridge never retries the answer or forwards it as chat.
+- Keep `routing.sqlite` private and use one worker. It stores snapshots, card payloads and receipts. Failed deliveries retry independently and coalesce to the latest state. A lost webhook receipt can produce a duplicate. After a permissions change, restore the private layout before retrying. Use separate state directories for separate servers.
 
 ## How it works
 
-1. [The T3 adapter](src/t3.ts) polls `thread.needs_input` and `thread.input_resolved` for each machine, including child threads. It calls only `t3_pending_request` for questions.
+1. [The T3 adapter](src/t3.ts) polls local `thread.needs_input` and `thread.input_resolved` events, including child threads. Optional fleet scans use `t3_thread_list` and discover linked questions through `t3_pending_request`.
 2. [The SQLite ledger](src/ledger.ts) commits each page and its cursor together. It identifies a request by machine alias, thread ID and request ID. Resolved entries suppress stale events after a restart.
 3. [The Discord adapter](src/discord.ts) prepares a DM with mentions and link previews disabled. Only a direct reply from the configured owner in that DM channel can be an answer.
 4. [The bridge](src/bridge.ts) rechecks the exact pending request and prompt before submitting. If the outcome is uncertain, it defers to T3. It never sends the reply as a new thread message.
