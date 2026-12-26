@@ -53,9 +53,37 @@ function simpleQuestion(questions: unknown[]): Question | null {
 }
 
 export class T3 {
-  constructor(private readonly call: Call) {}
+  constructor(private readonly call: Call, private readonly environmentId?: string) {}
+
+  private tool(name: string, args: object) {
+    return this.call("tools/call", { name, arguments: {
+      ...args, ...(this.environmentId ? { environmentId: this.environmentId } : {}),
+    } });
+  }
+
+  async threads(statuses?: string[], cursor?: number) {
+    const result = await this.tool("t3_thread_list", {
+      allProjects: true, includeSubagents: true, limit: 25, statuses, cursor,
+    });
+    if (!record(result) || !Array.isArray(result.threads) ||
+        !(result.nextCursor === null || (typeof result.nextCursor === "number" &&
+          Number.isSafeInteger(result.nextCursor) && result.nextCursor > (cursor ?? 0)))) {
+      throw new Error("Invalid thread page");
+    }
+    const threads = result.threads.map(t => {
+      if (!record(t) || !nonempty(t.threadId) || !nonempty(t.projectId) ||
+          !(nonempty(t.latestRunId) || t.latestRunId === null) || !nonempty(t.status) ||
+          !nonempty(t.updatedAt) || !Number.isFinite(Date.parse(t.updatedAt)) ||
+          typeof t.waitingForInput !== "boolean") throw new Error("Invalid thread");
+      return { thread: t.threadId, project: t.projectId, run: t.latestRunId, status: t.status,
+        waiting: t.waitingForInput, updated: Date.parse(t.updatedAt),
+        provider: nonempty(t.providerInstanceId) ? t.providerInstanceId : "" };
+    });
+    return { threads, next: result.nextCursor };
+  }
 
   async poll(name: Topic, cursor: string | null) {
+    if (this.environmentId) throw new Error("Events are local only");
     const page = await this.call("events/poll", {
       name, cursor, arguments: { includeSubagentChildren: true },
     });
@@ -70,14 +98,18 @@ export class T3 {
   }
 
   private pending(args: object) {
-    return this.call("tools/call", { name: "t3_pending_request", arguments: args });
+    return this.tool("t3_pending_request", args);
   }
 
   async isPending({ threadId, requestId }: Key) {
+    return (await this.pendingIds(threadId)).includes(requestId);
+  }
+
+  async pendingIds(threadId: string) {
     const result = await this.pending({ action: "list", threadId });
     if (!record(result) || !Array.isArray(result.requestIds) ||
         !result.requestIds.every(nonempty)) throw new Error("Invalid pending request list");
-    return result.requestIds.includes(requestId);
+    return result.requestIds;
   }
 
   async read({ threadId, requestId }: Key) {

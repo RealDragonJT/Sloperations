@@ -14,6 +14,7 @@ coverage/
 /instance/
 /layout.json
 /routes.json
+/fleet.json
 /memory/
 /personality/
 /secrets/

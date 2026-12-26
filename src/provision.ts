@@ -85,7 +85,7 @@ function privateOverwrites(target: Target): Overwrite[] {
   ];
 }
 
-function verifyChannel(ch: Channel, target: Target, name: string, parent: string | null) {
+export function verifyChannel(ch: Channel, target: Target, name: string, parent: string | null) {
   check(validId(ch.id) && ch.guild_id === target.guildId && ch.name === name &&
     ch.type === (parent === null ? 4 : 0) && (ch.parent_id ?? null) === parent,
     "Channel identity mismatch.");
@@ -96,7 +96,7 @@ function verifyChannel(ch: Channel, target: Target, name: string, parent: string
     "Existing channel permissions differ from the private layout. No overwrite attempted.");
 }
 
-function verifyHook(hook: Hook, target: Target, channel: string) {
+export function verifyHook(hook: Hook, target: Target, channel: string) {
   check(validId(hook.id) && hook.guild_id === target.guildId && hook.channel_id === channel &&
     hook.type === 1 && hook.user?.id === target.botId && hook.name === "Sloperations",
     "Webhook ownership or destination mismatch.");

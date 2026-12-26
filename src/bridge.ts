@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { answer, body, ownerReply, prompt, type Discord, type Message, type Owner } from "./discord.js";
 import { Ledger, type Ticket } from "./ledger.js";
-import type { Question, T3 } from "./t3.js";
+import type { Input, Question, T3 } from "./t3.js";
 
 export type Source = {
   t3: T3;
@@ -42,18 +42,40 @@ export class Bridge {
         this.ledger.savePage(machine, topic, page);
         more ||= page.hasMore;
       }
-      const failed: unknown[] = [];
-      for (const ticket of this.ledger.active(machine)) {
-        try {
-          await this.refresh(source, ticket);
-        } catch (error) {
-          failed.push(error);
-        }
-      }
-      if (failed.length) throw new AggregateError(failed, "Some notifications need retry");
+      await this.refreshAll(machine, source);
       // Report a checkpointed gap only once the caller can receive a successful result.
       return { more, truncated: this.ledger.takeGap(machine) };
     });
+  }
+
+  // A linked host exposes pending requests through tools, without a remote event cursor.
+  reconcile(machine: string, pending: Input[]) {
+    return this.serial(async () => {
+      const source = this.sources.get(machine);
+      if (!source) throw new Error("Unknown machine");
+      const closed = this.ledger.active(machine).filter(t =>
+        !pending.some(p => p.threadId === t.threadId && p.requestId === t.requestId));
+      for (const t of closed) {
+        if (t.kind === "approval") this.ledger.mark(t, "closed");
+        // refresh rechecks real question IDs on the host before closing them.
+      }
+      this.ledger.savePage(machine, "thread.needs_input", {
+        events: pending, cursor: "snapshot", truncated: false,
+      });
+      await this.refreshAll(machine, source);
+    });
+  }
+
+  private async refreshAll(machine: string, source: Source) {
+    const failed: unknown[] = [];
+    for (const ticket of this.ledger.active(machine)) {
+      try {
+        await this.refresh(source, ticket);
+      } catch (error) {
+        failed.push(error);
+      }
+    }
+    if (failed.length) throw new AggregateError(failed, "Some notifications need retry");
   }
 
   private async finish(t: Ticket) {

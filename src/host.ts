@@ -31,7 +31,7 @@ export function localMcp(port: number, run: Cli = cli, request = fetch): Call {
     const name = "name" in params ? params.name : null;
     if (method === "events/poll"
         ? name !== "thread.needs_input" && name !== "thread.input_resolved"
-        : method !== "tools/call" || name !== "t3_pending_request") {
+        : method !== "tools/call" || (name !== "t3_pending_request" && name !== "t3_thread_list")) {
       throw new Error("Unsupported MCP operation");
     }
     if (!token || Date.now() >= renewAt) {
