@@ -237,17 +237,85 @@ test("caption survives an unreadable file, safe reason is logged once and empty 
   } finally { await coordinator.close(); }
 });
 
-test("image MIME aliases, missing extensions and decoded lengths retain strict format and byte checks", async () => {
+test("image MIME aliases and missing extensions tolerate encoded wire sizes but require matching formats", async () => {
   const jpeg = await sharp(await image()).jpeg().toBuffer();
   const file = { ...meta("Screenshot", jpeg.length), content_type: "image/jpg" };
   const serve = async () => new Response(jpeg, { headers: { "Content-Type": "image/jpeg",
     "Content-Encoding": "gzip", "Content-Length": "10" } });
   assert.equal((await download(file, channel, serve)).type, "image/jpeg");
   assert.equal((await download({ ...file, filename: "image.jpg" }, channel, serve)).type, "image/jpeg");
-  await assert.rejects(download({ ...file, size: 1 }, channel, serve), { reason: "length" });
+  assert.equal((await download({ ...file, size: 1 }, channel, serve)).type, "image/jpeg");
   await assert.rejects(download({ ...file, filename: "spoof.png" }, channel, serve), { reason: "mismatch" });
   await assert.rejects(download({ ...file, content_type: "image/png" }, channel, async () => new Response(jpeg)),
     { reason: "image" });
+});
+
+test("camera JPEGs use the complete response despite smaller or larger Discord sizes", async () => {
+  const jpeg = await sharp(await image()).withMetadata({ orientation: 6 }).jpeg().toBuffer();
+  for (const size of [1, jpeg.length + 100, 9 * MiB]) {
+    const file = { ...meta("camera.jpg", size), content_type: "image/jpeg" };
+    const result = await download(file, channel, async () => new Response(jpeg,
+      { headers: { "Content-Length": String(jpeg.length), "Content-Type": "image/jpeg" } }));
+    const preview = await sharp(result.data).metadata();
+    assert.deepEqual([preview.width, preview.height, preview.exif], [32, 80, undefined]);
+  }
+  for (const ext of ["png", "webp"] as const) {
+    const body = await sharp(jpeg)[ext]().toBuffer();
+    assert.equal((await download(meta("shot." + ext, 1), channel, async () => new Response(body))).type, "image/jpeg");
+  }
+});
+
+test("image intake rejects incomplete transfers, truncated or corrupt images and oversized inputs", async () => {
+  const png = await image();
+  const jpeg = await sharp(png).jpeg().toBuffer();
+  const file = meta("photo.jpg", jpeg.length);
+  for (const length of [jpeg.length - 1, jpeg.length + 1]) {
+    await assert.rejects(download(file, channel, async () => new Response(jpeg,
+      { headers: { "Content-Length": String(length) } })), { reason: "length" });
+  }
+  const huge = await sharp({ create: { width: 5001, height: 5000, channels: 3, background: "red" } }).jpeg().toBuffer();
+  for (const body of [jpeg.subarray(0, -2), Buffer.alloc(42), huge]) {
+    await assert.rejects(download(file, channel, async () => new Response(body)), { reason: "image" });
+  }
+  await assert.rejects(download(meta("shot.png", 1), channel, async () => new Response(png.subarray(0, -12))),
+    { reason: "image" });
+  const webp = await sharp(png).webp().toBuffer();
+  await assert.rejects(download(meta("shot.webp", 1), channel, async () => new Response(webp.subarray(0, -4))),
+    { reason: "image" });
+  await assert.rejects(download(file, channel, async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(jpeg); },
+    pull(controller) { controller.error(new Error("private transport detail")); },
+  }))), { reason: "download" });
+  let cancelled = false;
+  await assert.rejects(download(file, channel, async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(jpeg); controller.enqueue(Buffer.alloc(8 * MiB)); },
+    cancel() { cancelled = true; },
+  }))), { reason: "size" });
+  assert.ok(cancelled);
+  for (const name of ["doc.pdf", "notes.txt", "clip.mp4"]) {
+    for (const size of [2, 4]) {
+      await assert.rejects(download(meta(name, size), channel, async () => new Response(Buffer.from("abc")), true),
+        { reason: "length" });
+    }
+  }
+});
+
+test("batch charges source bytes before resizing and keeps other valid files after overflow", async t => {
+  const { files } = setup(t);
+  const jpeg = await sharp(await image()).jpeg().toBuffer();
+  // Valid JPEG comment segments make a large original with a tiny preview.
+  const comment = Buffer.alloc(65536, 65);
+  comment.set([0xff, 0xfe, 0xff, 0xfe]);
+  const large = Buffer.concat([jpeg.subarray(0, 2), ...Array(64).fill(comment), jpeg.subarray(2)]);
+  const photo = meta("photo.jpg", 1);
+  const note = meta("note.txt", text.length, "123456789012345678");
+  const small = meta("small.jpg", 8 * MiB, "323456789012345678");
+  const intake = await files.receive([photo, photo, note, small], channel,
+    async url => new Response(String(url) === note.url ? text : String(url) === small.url ? jpeg : large));
+  assert.deepEqual(intake.issues.map(i => [i.index, i.reason]), [[2, "size"]]);
+  assert.match(intake.prompt, /"index":1/);
+  assert.match(intake.prompt, /"index":3/);
+  assert.match(intake.prompt, /"index":4/);
 });
 
 test("video is opt-in, audio-only files stay unsupported and rejected files do not poison the batch", async t => {

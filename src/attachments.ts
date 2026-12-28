@@ -108,13 +108,12 @@ export class Attachments {
         if (type.startsWith("video/")) {
           if (clip || file.size > maxVideoBytes) throw new IntakeError("videoLimit");
           clip = true;
-        } else {
-          if (bytes + file.size > 8 * MiB) throw new IntakeError("size");
         }
-        const { data, type: contentType, video } = await download(file, channel, request, this.video);
+        const { data, type: contentType, sourceBytes, video } =
+          await download(file, channel, request, this.video, 8 * MiB - bytes);
         const [item] = transaction(this.db, () =>
           this.save([{ name: "", data, contentType, video }], null, Date.now()));
-        if (!video) bytes += file.size;
+        if (!video) bytes += sourceBytes;
         tokens.push({ index: i + 1, ...item, video });
       } catch (error) { issues.push(issue(i + 1, error)); }
     }
