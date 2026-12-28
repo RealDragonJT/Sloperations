@@ -16,6 +16,8 @@ pnpm test
 
 The first simulated thread asks which format to export. By default the owner replies with `2`, which the bridge maps to the **JSON** option. Try `pnpm demo 1` to choose CSV instead. A second question is answered inside T3. Its DM closes and a late Discord reply is ignored.
 
+Try the [offline guild decision simulator](docs/guild-decisions.md) with `pnpm demo:guild`. It uses synthetic examples and leaves server chat disabled.
+
 Node 22 may print an experimental warning for its built-in SQLite module.
 
 ## Run privately on a T3 host

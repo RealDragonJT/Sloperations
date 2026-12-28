@@ -10,9 +10,10 @@
   "packageManager": "pnpm@11.1.0",
   "scripts": {
     "build": "tsc",
-    "test": "pnpm build && node --test dist/test/bridge.test.js dist/test/live.test.js dist/test/provision.test.js dist/test/routing.test.js dist/test/panel.test.js dist/test/fleet.test.js dist/test/continuity.test.js dist/test/handoffs.test.js dist/test/activity.test.js",
+    "test": "pnpm build && node --test dist/test/bridge.test.js dist/test/live.test.js dist/test/provision.test.js dist/test/routing.test.js dist/test/panel.test.js dist/test/fleet.test.js dist/test/continuity.test.js dist/test/handoffs.test.js dist/test/activity.test.js dist/test/guild-decisions.test.js",
     "setup:server": "node dist/src/setup-server.js",
     "start": "node dist/src/live.js",
+    "demo:guild": "pnpm build && node dist/src/guild-demo.js",
     "demo": "pnpm build && node dist/src/demo.js"
   },
   "devDependencies": {
