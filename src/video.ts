@@ -92,14 +92,14 @@ function extract(data: Source, at: number, args: string[], bytes: number, page?:
     "-i", "/clip", ...args, "pipe:1"], bytes, page);
 }
 
-// Constant bitrate keeps seeks accurate without a header that needs rewriting.
+// Excerpts are mono, so encode mono with a fast preset. Constant bitrate keeps seeks accurate without a header that needs rewriting.
 export async function toMp3(data: Source, seconds: number, dest: string) {
-  const limit = Math.ceil(seconds * 17000) + 1048576;
+  const limit = Math.ceil(seconds * 13000) + 1048576;
   ensureSpace(dirname(dest), limit);
   const fd = openSync(dest, "wx", 0o600);
   try {
     await decode(data, "ffmpeg", ["-nostdin", "-i", "/clip", "-map", "0:a:0", "-map_metadata", "-1",
-      "-c:a", "libmp3lame", "-b:a", "128k", "-ac", "2", "-ar", "44100", "-write_xing", "0", "-id3v2_version", "0",
+      "-c:a", "libmp3lame", "-b:a", "96k", "-compression_level", "7", "-ac", "1", "-ar", "44100", "-write_xing", "0", "-id3v2_version", "0",
       "-f", "mp3", "pipe:1"], limit, undefined, fd);
     if (!fstatSync(fd).size) throw invalid();
   } catch (e) {

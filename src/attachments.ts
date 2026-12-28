@@ -175,7 +175,7 @@ export class Attachments {
       probe = await probeVideo(source);
       this.db.prepare("UPDATE media.files SET name=? WHERE token=? AND job IS NULL").run(JSON.stringify(probe), token);
     }
-    return { source, label: String(row.type), ...probe as Probe };
+    return { source, ...probe as Probe };
   }
 
   nativeEnabled() {
@@ -220,10 +220,12 @@ export class Attachments {
     const tmp = join(this.spool, randomUUID());
     try {
       await this.convert(source, seconds, tmp);
+      this.inbound(token); // Never leave a copy behind an original that expired meanwhile.
       renameSync(tmp, path);
       return path;
-    } catch {
-      this.unconverted.add(token);
+    } catch (e) {
+      // Disk space can recover. Other failures will repeat.
+      if (!(e instanceof IntakeError && e.reason === "disk")) this.unconverted.add(token);
       return undefined;
     } finally { rmSync(tmp, { force: true }); }
   }
