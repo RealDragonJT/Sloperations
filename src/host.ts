@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { metadataOnly, ResponseDenied, type Call } from "./t3.js";
+import { activityPage, metadataOnly, ResponseDenied, type Call } from "./t3.js";
 
 export type Cli = (args: string[], input?: string) => Promise<string>;
 
@@ -23,7 +23,8 @@ export const cli: Cli = (args, input) => new Promise((resolve, reject) => {
 const protocol = "2026-07-28";
 
 // A local T3 host can issue scoped, temporary MCP sessions via its own CLI.
-export function localMcp(port: number, run: Cli = cli, request = fetch, answerToken?: string): Call {
+export function localMcp(port: number, run: Cli = cli, request = fetch, answerToken?: string,
+                         activityThread?: () => string | undefined): Call {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid T3 port");
   let token = "";
   let renewAt = 0;
@@ -37,9 +38,11 @@ export function localMcp(port: number, run: Cli = cli, request = fetch, answerTo
     }
     if (name === "t3_thread_read") {
       const args = "arguments" in params && params.arguments as Record<string, unknown>;
-      if (!args || typeof args.threadId !== "string" ||
-          Object.entries(metadataOnly).some(([k, value]) => args[k] !== value) ||
-          Object.keys(args).some(k => !["environmentId", "threadId"].includes(k) && !Object.hasOwn(metadataOnly, k))) {
+      if (!args || typeof args.threadId !== "string") throw new Error("Missing thread");
+      const chat = args.view === "messages" && args.threadId === activityThread?.();
+      const allowed = chat ? activityPage : metadataOnly;
+      if (Object.entries(allowed).some(([k, value]) => args[k] !== value) ||
+          Object.keys(args).some(k => k !== "threadId" && (chat || k !== "environmentId") && !Object.hasOwn(allowed, k))) {
         throw new Error("Expected a metadata-only read");
       }
     }

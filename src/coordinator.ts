@@ -36,6 +36,13 @@ export class Coordinator {
     `);
   }
 
+  threadId() {
+    const { userId, dmChannelId, project } = this.config;
+    const row = this.db.prepare("SELECT thread FROM conversation WHERE owner=? AND channel=? AND project=?")
+      .get(userId, dmChannelId, project);
+    return typeof row?.thread === "string" ? row.thread : undefined;
+  }
+
   receive(event: Event, send: (text: string) => Promise<void>) {
     if (!isOwnerDM(this.config, event) || event.type !== 0 || event.message_reference) {
       return Promise.resolve();

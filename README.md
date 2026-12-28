@@ -117,6 +117,14 @@ These tools give a trusted, dedicated coordinator project a private notebook, ha
 - `notify_owner` queues a private text DM. `delivery_status` reads its receipt. Reuse the same ID on retries. The bridge retries with a stable Discord nonce and clears delivered text. Discord's deduplication window is finite. Losing a receipt during a long outage can still cause a duplicate. Restoring old backups can also replay pending messages. Inspect outstanding deliveries before restarting a restored worker.
 - Optional `COORDINATOR_TIMEZONE` defaults to UTC. `COORDINATOR_QUIET_HOURS=23-7` holds task reports from 23:00 through 06:59 local time and suppresses social messages. Explicit reminders bypass quiet hours. Scheduled turns may queue behind active work. `COORDINATOR_SOCIAL=true` allows at most two social messages per rolling 24 hours, at least four hours apart. The bridge measures both limits from Discord delivery receipts and rechecks them before sending. Social messages expire after 15 minutes. This setting creates no recurring wake-ups.
 
+### Active conversations during quiet hours
+
+A new text DM from the configured owner opens a ten-minute window for private task reports, including reports already queued. The bridge uses Discord's message creation time. Replaying the same event cannot extend the window. The next five-second queue check can release a report. The exception applies only to task reports. Social limits, social quiet hours and explicit reminder behavior are unchanged.
+
+On a **single-owner** T3 installation, set `COORDINATOR_T3_ACTIVITY=true` to include direct web and mobile chat in the bound local coordinator thread. Leave it off if others can post there. T3 identifies direct user input but does not establish which person used a shared account. While a task is held, the bridge checks at most once per 15 seconds. It requests 25 recent messages with text capped at one character, uses only provenance and timestamps, and saves only the latest valid activity time per source. Agent messages, scheduled callbacks, forwarded or inherited items and unavailable metadata cannot open the window. Older input outside the recent page may be missed.
+
+For a maintenance blocker or approval request, have the worker send the coordinator a concise private-safe description and a stable ID for that specific decision. The coordinator verifies the request and queues `notify_owner` with kind `task` and that same ID on every retry. Use distinct IDs for subsequent decisions and the final report. The DM alerts the owner. Permission approval stays in T3.
+
 ### Recover a missed completion callback
 
 Enable coordinator tools and list each trusted environment in `fleet.json`. The bridge checks only explicit fleet entries, independently of project webhooks. Restart the bridge before refreshing the coordinator's MCP tools so the new table exists. Previously saved assignments stay manual until registered again. No conversation history is imported.

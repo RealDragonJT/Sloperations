@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { body, type Discord, type Owner } from "./discord.js";
+import { active } from "./activity.js";
 
 export type Profile = Owner & { project: string; bot: string };
 export type Policy = { zone: string; quiet?: [number, number]; social: boolean };
@@ -35,6 +36,7 @@ export function openStore(file: string, project: string, profile?: Profile, sett
     if (profile && settings) {
       db.exec(`
         CREATE TABLE IF NOT EXISTS profile (id INTEGER PRIMARY KEY, binding TEXT, policy TEXT);
+        CREATE TABLE IF NOT EXISTS owner_activity (source TEXT PRIMARY KEY, at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS memories (
           key TEXT PRIMARY KEY, kind TEXT, text TEXT, source TEXT, updated INTEGER
         );
@@ -105,19 +107,20 @@ export function enqueue(db: DatabaseSync, id: string, kind: Kind, content: strin
 
 // One bridge drains this database. Keep the nonce stable across lost receipts
 // and restarts. Discord enforces nonces only for a limited window.
-export async function deliver(db: DatabaseSync, discord: Discord, clock = Date.now) {
+export async function deliver(db: DatabaseSync, discord: Discord, clock = Date.now, probe?: () => Promise<void>) {
   const profile = db.prepare("SELECT binding FROM profile WHERE id=1").get()!;
   const channel = JSON.parse(String(profile.binding))[2];
   const p = settings(db);
+  const defer = (now: number) => quiet(now, p) && !active(db, now, !!probe);
   const start = clock();
   const rows = db.prepare(`SELECT id,kind,content,created,attempts FROM notifications
     WHERE sent IS NULL AND retry<=? AND (?=0 OR kind<>'task') ORDER BY rowid LIMIT 10`)
-    .all(start, Number(quiet(start, p)));
+    .all(start, Number(defer(start)));
   let failed = false;
   for (const row of rows) {
     const id = String(row.id);
     const now = clock();
-    if (row.kind === "task" && quiet(now, p)) continue;
+    if (row.kind === "task" && defer(now)) continue;
     if (row.kind === "social" && (now - Number(row.created) > socialLifetime || !socialAllowed(db, now, p, false))) {
       db.prepare("UPDATE notifications SET content=NULL,sent=? WHERE id=?").run(now, id);
       continue;
@@ -133,5 +136,7 @@ export async function deliver(db: DatabaseSync, discord: Discord, clock = Date.n
       db.prepare("UPDATE notifications SET attempts=attempts+1,retry=? WHERE id=?").run(retry, id);
     }
   }
+  if (probe && defer(clock()) && db.prepare(`SELECT 1 FROM notifications
+      WHERE kind='task' AND sent IS NULL AND retry<=?`).get(clock())) await probe();
   if (failed) throw new Error("Owner notification pending");
 }
