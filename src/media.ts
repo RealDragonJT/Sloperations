@@ -57,12 +57,14 @@ function verifyType(file: Attachment, type: string, header?: string | null) {
 
 // Never log URL, response body, filenames or fetch exceptions. Gateway metadata
 // alone selects the CDN endpoint. Redirects never receive a signed query.
-export async function download(file: Attachment, channel: string, request = fetch, video = false):
-    Promise<{ data: Buffer; type: string; video?: VideoInfo }> {
+export async function download(file: Attachment, channel: string, request = fetch, video = false, remaining = 8 * MiB):
+    Promise<{ data: Buffer; type: string; sourceBytes: number; video?: VideoInfo }> {
   const type = incoming(file, video);
   const clip = type.startsWith("video/");
+  const image = type.startsWith("image/");
+  const limit = clip ? maxVideoBytes : Math.min(remaining, 8 * MiB);
   if (!Number.isSafeInteger(file.size) || file.size <= 0) throw new IntakeError("empty");
-  if (file.size > (clip ? maxVideoBytes : 8 * MiB)) throw new IntakeError(clip ? "videoLimit" : "size");
+  if (limit <= 0 || (!image && file.size > limit)) throw new IntakeError(clip ? "videoLimit" : "size");
   if (type === "text/plain" && file.size > MiB / 2) throw new IntakeError("textSize");
   if (!URL.canParse(file.url)) throw new IntakeError("address");
   const url = new URL(file.url);
@@ -70,7 +72,7 @@ export async function download(file: Attachment, channel: string, request = fetc
   if (url.origin !== "https://cdn.discordapp.com" || url.username || url.password || url.hash ||
       !path || path[1] !== channel || path[2] !== file.id || /%2f|%5c/i.test(url.pathname)) throw new IntakeError("address");
   verifyType(file, type, file.content_type);
-  const data = Buffer.alloc(file.size);
+  let data: Buffer;
   try {
     const response = await request(url, { redirect: "error", credentials: "omit",
       headers: { "accept-encoding": "identity" }, signal: AbortSignal.timeout(clip ? 45000 : 15000) });
@@ -78,24 +80,36 @@ export async function download(file: Attachment, channel: string, request = fetc
     try {
       if (response.status !== 200 || response.redirected || !reader) throw new IntakeError("download", response.status);
       const length = response.headers.get("content-length");
-      const encoding = response.headers.get("content-encoding");
-      if ((!encoding || encoding === "identity") && length !== null && Number(length) !== file.size)
-        throw new IntakeError("length");
+      const encoding = response.headers.get("content-encoding")?.toLowerCase();
+      // Discord's image size can differ from the CDN representation. Fetch
+      // decodes compressed bodies, so only identity lengths describe our bytes.
+      const expected = (!encoding || encoding === "identity") && length !== null ? Number(length) : undefined;
+      if (expected !== undefined) {
+        if (!Number.isSafeInteger(expected) || expected <= 0 || (!image && expected !== file.size))
+          throw new IntakeError("length");
+        if (expected > limit) throw new IntakeError("size");
+      }
       verifyType(file, type, response.headers.get("content-type"));
+      data = Buffer.alloc(image ? expected ?? limit : file.size);
       let offset = 0;
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
-        if (offset + value.length > data.length) throw new IntakeError("length");
+        if (offset + value.length > data.length)
+          throw new IntakeError(image && offset + value.length > limit ? "size" : "length");
         data.set(value, offset);
         offset += value.length;
       }
-      if (offset !== data.length) throw new IntakeError("length");
+      if (image && expected === undefined) data = data.subarray(0, offset);
+      else if (offset !== data.length) throw new IntakeError("length");
     } finally { await reader?.cancel().catch(() => {}); }
   } catch (e) { throw e instanceof IntakeError ? e : new IntakeError("download"); }
   try {
-    if (clip) return { data, type, video: await probeVideo(data, type) };
-    return await validate(data, type, false);
+    if (clip) return { data, type, sourceBytes: data.length, video: await probeVideo(data, type) };
+    // Sharp can decode PNGs missing the final IEND chunk.
+    if (type === "image/png" && data.subarray(-12).toString("hex") !== "0000000049454e44ae426082")
+      throw new IntakeError("image");
+    return { ...await validate(data, type, false), sourceBytes: data.length };
   } catch (e) {
     if (e instanceof IntakeError) throw e;
     throw new IntakeError(clip ? "videoInvalid" : type.startsWith("image/") ? "image" : "document");
