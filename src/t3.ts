@@ -14,6 +14,10 @@ export type Question = {
 // For tools/call, return structuredContent only after checking isError.
 export type Call = (method: "events/poll" | "tools/call", params: object) => Promise<unknown>;
 
+// Request run history past the message range. Never acknowledge a child result
+// by fetching its final message as a side effect of checking a handoff.
+export const metadataOnly = { runLimit: 50, afterPosition: 2147483647, limit: 1, maxCharsPerItem: 1 } as const;
+
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -75,6 +79,31 @@ export class T3 {
     return this.call("tools/call", { name, arguments: {
       ...args, ...(this.environmentId ? { environmentId: this.environmentId } : {}),
     } });
+  }
+
+  async runOutcome(threadId: string, runId: string, environmentId: string) {
+    if (this.environmentId && this.environmentId !== environmentId) throw new Error("Unexpected source");
+    const data = await this.tool("t3_thread_read", { threadId, ...metadataOnly });
+    if (!record(data) || !record(data.thread) || data.thread.threadId !== threadId ||
+        !Array.isArray(data.items) || data.items.length || !Array.isArray(data.recentRuns)) {
+      throw new Error("Invalid run metadata");
+    }
+    const t = data.thread;
+    const expected = "t3-thread://v2/" + environmentId + "/" + threadId;
+    if (t.link != null && (!nonempty(t.link) || (t.link !== expected && !t.link.endsWith("](" + expected + ")")))) {
+      throw new Error("Unexpected thread link");
+    }
+    if (t.movedTo || t.pendingRequestCount !== 0 || t.blockedOnThreadWait ||
+        (t.pendingBackgroundTasks != null && (!Array.isArray(t.pendingBackgroundTasks) ||
+          t.pendingBackgroundTasks.length))) return;
+    const found = data.recentRuns.filter(record).filter(r => r.runId === runId);
+    if (found.length !== 1 || t.activeRunId === runId) return;
+    const { status, completedAt } = found[0]!;
+    if (!nonempty(completedAt) || !Number.isFinite(Date.parse(completedAt))) return;
+    if (status === "completed" || status === "failed" || status === "cancelled" ||
+        status === "interrupted" || status === "rolled_back") {
+      return { status, ended: Date.parse(completedAt) } as const;
+    }
   }
 
   async links() {

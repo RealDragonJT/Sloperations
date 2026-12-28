@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { enqueue } from "./continuity.js";
+import { recordTask } from "./handoffs.js";
 
 const key = z.string().regex(/^[a-zA-Z0-9_.:/%-]{1,200}$/);
 const short = z.string().trim().min(1).max(240);
@@ -34,26 +35,22 @@ export function companion(db: DatabaseSync) {
     inputSchema: { key },
   }, args => result({ removed: db.prepare("DELETE FROM memories WHERE key=?").run(args.key).changes }));
   server.registerTool("task_record", {
-    description: "Record or update a real handoff, reminder or commitment. Use its stable task ID, destination and latest verified state. This does not launch work.",
-    inputSchema: { id: key, target: short, summary: note, state },
-  }, args => {
-    const changed = db.prepare(`INSERT INTO assignments VALUES (?,?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET summary=excluded.summary,state=excluded.state,updated=excluded.updated
-      WHERE assignments.target=excluded.target`)
-      .run(args.id, args.target, args.summary, args.state, Date.now()).changes;
-    return result({ saved: !!changed });
-  });
+    description: "Track an open T3 handoff with id=run ID, target=exact thread link. For another stable ID also pass runId. Set notify=false at registration for silent work. Reuse id for the final task DM. Check tracked=true for recovery. Other records are manual.",
+    inputSchema: { id: key, target: z.string().trim().min(1).max(1024), summary: note, state,
+      runId: key.optional(), notify: z.boolean().optional() },
+  }, args => result(recordTask(db, args)));
   server.registerTool("tracked_tasks", {
     description: "Read saved tracking notes. Defaults to open tasks. Verify live T3 status before claiming an outcome.",
     inputSchema: { id: key.optional(), state: state.optional(), offset: z.number().int().nonnegative().default(0) },
   }, args => {
     const filter = args.id ? "id=?" : args.state ? "state=?" : "state IN ('queued','active','blocked')";
     const value = args.id ?? args.state;
-    return result(db.prepare(`SELECT * FROM assignments WHERE ${filter} ORDER BY updated DESC,id LIMIT 10 OFFSET ?`)
+    return result(db.prepare(`SELECT assignments.*,runId,environmentId,threadId,notify,outcome
+      FROM assignments LEFT JOIN handoffs USING(id) WHERE ${filter} ORDER BY updated DESC,id LIMIT 10 OFFSET ?`)
       .all(...(value ? [value] : []), args.offset));
   });
   server.registerTool("notify_owner", {
-    description: "Queue one private DM on an independent wake. Never repeat a direct DM reply. Reuse the same ID on retry. Reminder is only for explicit owner reminders due now. Task reports respect quiet hours. Social messages are optional and rate limited.",
+    description: "Queue one private DM on an independent wake. Use the exact task_record ID for a final task report and retries, separate IDs for blockers. Never echo a direct DM reply. Reminder is only for explicit owner reminders due now. Task reports respect quiet hours. Social messages are optional and rate limited.",
     inputSchema: { id: key, kind: z.enum(["reminder", "task", "social"]), content: z.string().trim().min(1).max(1900) },
   }, args => result(enqueue(db, args.id, args.kind, args.content)));
   server.registerTool("delivery_status", {
