@@ -20,35 +20,61 @@ export const cli: Cli = (args, input) => new Promise((resolve, reject) => {
   child.stdin?.end(input);
 });
 
+// The last thing the coordinator said in one exact run.
+export const finalReply = (run: Cli) => async (thread: string, runId: string) => {
+  const { messages } = JSON.parse(await run(["thread", "show", thread, "--messages", "50", "--json"])) as
+    { messages: { role: string; runId: string; text: string }[] };
+  return messages.findLast(m => m.role === "assistant" && m.runId === runId)?.text ?? "";
+};
+
 const protocol = "2026-07-28";
+
+// The dedicated grant covers these operations and no others. Each is pinned to
+// the owner's one conversation and an exact argument shape.
+function steering(name: unknown, args: Record<string, unknown>, thread: string | undefined) {
+  const text = (...keys: string[]) => keys.every(k => typeof args[k] === "string" && args[k]);
+  const only = (...keys: string[]) => Object.keys(args).every(k => keys.includes(k));
+  if (!thread || args.threadId !== thread) return false;
+  if (name === "t3_thread_send") {
+    return args.mode === "queue" && text("message", "clientRequestId") &&
+      only("threadId", "mode", "message", "clientRequestId");
+  }
+  if (name === "t3_queue") {
+    return args.action === "promote_to_steer" && text("queuedRunId", "targetRunId") &&
+      only("threadId", "action", "queuedRunId", "targetRunId");
+  }
+  return name === "t3_thread_wait" && text("runId") && typeof args.timeoutMs === "number" && args.timeoutMs <= 5000 &&
+    only("threadId", "runId", "timeoutMs", "untilDelegatedWorkSettled");
+}
 
 // A local T3 host can issue scoped, temporary MCP sessions via its own CLI.
 export function localMcp(port: number, run: Cli = cli, request = fetch, answerToken?: string,
-                         activityThread?: () => string | undefined): Call {
+                         activityThread?: () => string | undefined,
+                         steerThread?: () => string | undefined): Call {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid T3 port");
   let token = "";
   let renewAt = 0;
   return async (method, params) => {
     const name = "name" in params ? params.name : null;
-    if (method === "events/poll"
+    const args = ("arguments" in params && params.arguments || {}) as Record<string, unknown>;
+    const dm = method === "tools/call" && !!answerToken && steering(name, args, steerThread?.());
+    if (!dm && (method === "events/poll"
         ? name !== "thread.needs_input" && name !== "thread.input_resolved"
         : method !== "tools/call" || typeof name !== "string" || !["t3_pending_request", "t3_thread_list",
-          "t3_project_list", "t3_environment_links", "t3_thread_read"].includes(name)) {
+          "t3_project_list", "t3_environment_links", "t3_thread_read"].includes(name))) {
       throw new Error("Unsupported MCP operation");
     }
     if (name === "t3_thread_read") {
-      const args = "arguments" in params && params.arguments as Record<string, unknown>;
-      if (!args || typeof args.threadId !== "string") throw new Error("Missing thread");
-      const chat = args.view === "messages" && args.threadId === activityThread?.();
+      if (typeof args.threadId !== "string") throw new Error("Missing thread");
+      const chat = args.view === "messages" && [activityThread?.(), steerThread?.()].includes(args.threadId);
       const allowed = chat ? activityPage : metadataOnly;
       if (Object.entries(allowed).some(([k, value]) => args[k] !== value) ||
           Object.keys(args).some(k => k !== "threadId" && (chat || k !== "environmentId") && !Object.hasOwn(allowed, k))) {
         throw new Error("Expected a metadata-only read");
       }
     }
-    const answering = name === "t3_pending_request" && "arguments" in params &&
-      (params.arguments as { action?: string })?.action === "respond";
-    const dedicated = answering && answerToken;
+    const writing = dm && name !== "t3_thread_wait" || name === "t3_pending_request" && args.action === "respond";
+    const dedicated = writing && answerToken;
     if (!dedicated && (!token || Date.now() >= renewAt)) {
       token = await run(["auth", "session", "issue", "--subject", "mcp-client",
         "--scope", "orchestration:read", "--scope", "orchestration:operate",
@@ -75,7 +101,7 @@ export function localMcp(port: number, run: Cli = cli, request = fetch, answerTo
     if (!dedicated && response.status === 401) renewAt = 0;
     if (!response.ok) throw new Error("Local MCP returned HTTP " + response.status);
     const rpc = await response.json();
-    if (rpc?.id === 1 && !rpc.error && rpc.result?.isError && answering) {
+    if (rpc?.id === 1 && !rpc.error && rpc.result?.isError && writing) {
       // Only a specific, explicit refusal is safe to distinguish from a lost receipt.
       const text = rpc.result.content?.[0]?.text;
       let code: unknown;

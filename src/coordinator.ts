@@ -1,7 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { attached, type Message, type Owner } from "./discord.js";
 import type { Cli } from "./host.js";
-import type { Question } from "./t3.js";
+import { ResponseDenied, type Question } from "./t3.js";
+import type { Turns } from "./turns.js";
 import type { Attachments } from "./attachments.js";
 import { IntakeError, issue, type Intake } from "./intake.js";
 
@@ -13,6 +14,8 @@ export type CoordinatorConfig = Owner & {
   project: string;
   provider: string;
   model: string;
+  // Present only when follow-ups may join the DM turn they follow.
+  turns?: Turns;
 };
 
 type Event = Message & { id: string };
@@ -22,6 +25,8 @@ export function isOwnerDM(owner: Owner, event: Event) {
     !event.guild_id && !event.webhook_id && !event.author.bot &&
     !!event.id && typeof event.content === "string" && (!!event.content.trim() || attached(event).length > 0);
 }
+
+const sentAt = (id: string) => /^\d{15,22}$/.test(id) ? Number(BigInt(id) >> 22n) + 1420070400000 : undefined;
 
 // The regular DM conversation has one dedicated thread. Never forward an
 // unmatched Discord reply as a new instruction or guess a destination.
@@ -58,8 +63,8 @@ export class Coordinator {
     const prefix = this.config.compact ? "[Owner DM · auto-reply]\n" :
       "Private DM from the authenticated owner. Reply directly in this conversation. " +
       "The bridge delivers your final answer to Discord. Never send it separately.\n\n";
-    return this.turn(event.id, async () => {
-      if (!files.length) return prefix + event.content;
+    return this.turn(event.id, async timing => {
+      if (!files.length) return prefix + timing + event.content;
       let intake: Intake;
       try {
         intake = this.config.attachments
@@ -83,7 +88,7 @@ export class Coordinator {
       if (!prompt && !event.content.trim()) return;
       const context = warning ? "Skipped files. Never infer missing contents or act on incomplete instructions.\n" +
         warning + "\n" : "";
-      return prefix + note + context + prompt + event.content;
+      return prefix + timing + note + context + prompt + event.content;
     }, send);
   }
 
@@ -95,10 +100,13 @@ export class Coordinator {
       "The bridge handles delivery.\n" + JSON.stringify({ question: question.question, options: question.options }), send);
   }
 
-  private turn(id: string, input: string | (() => Promise<string | undefined>), send: (text: string) => Promise<void>) {
+  private turn(id: string, input: string | ((timing: string) => Promise<string | undefined>), send: (text: string) => Promise<void>) {
     if (!this.config.eventsReady()) {
       return send("T3 is still syncing. I didn't start anything. Check !status, then resend your message.");
     }
+    const turns = this.config.turns;
+    // The rest of a turn runs outside the queue, so follow-ups can reach it.
+    let following: Promise<void> | undefined;
     const result = this.queue.then(async () => {
       const { userId, dmChannelId, project, provider, model } = this.config;
       const key = [userId, dmChannelId, project];
@@ -107,16 +115,35 @@ export class Coordinator {
       if (this.db.prepare("SELECT 1 FROM received WHERE message=?").get(id)) return;
       if (row && row.thread === null) throw new Error("Unconfirmed coordinator launch");
       const thread = row?.thread;
+      let busy = false;
       if (thread) {
-        const state = JSON.parse(await this.run(["thread", "show", String(thread), "--messages", "0", "--json"]));
-        if (state?.thread?.threadId !== thread || state.thread.pendingRequestCount !== 0) {
+        let pending: unknown;
+        if (turns) {
+          const state = await turns.check(String(thread));
+          pending = state.pending;
+          busy = !!state.active;
+        } else {
+          const state = JSON.parse(await this.run(["thread", "show", String(thread), "--messages", "0", "--json"]));
+          pending = state?.thread?.threadId === thread ? state.thread.pendingRequestCount : undefined;
+        }
+        if (pending !== 0) {
           await send("Check my pending request in T3 before sending a new instruction.");
           return;
         }
       }
       this.db.prepare("INSERT INTO received VALUES (?)").run(id);
-      const prompt = typeof input === "string" ? input : await input();
+      const prompt = typeof input === "string" ? input : await input(turns && thread ? this.timing(id, turns, busy) : "");
       if (!prompt) return;
+      if (turns && thread) {
+        try {
+          following = (await turns.submit(String(thread), id, prompt, typeof input === "string", send)).done;
+          return;
+        } catch (error) {
+          // T3 refused the grant and took nothing. Queue it the ordinary way.
+          if (!(error instanceof ResponseDenied)) throw error;
+          this.config.report?.("T3 refused steering. Queueing owner DMs.");
+        }
+      }
       if (!row) this.db.prepare("INSERT INTO conversation VALUES (?, ?, ?, NULL)").run(...key);
       const args = thread
         ? ["thread", "send", String(thread), "-"]
@@ -136,11 +163,25 @@ export class Coordinator {
       await send(result.reply);
     });
     this.queue = result.catch(() => {});
-    return result;
+    return result.then(() => following);
+  }
+
+  // The owner may have written this before seeing a reply or question that
+  // arrives in between. Say so, since T3 shows only the order of arrival.
+  private timing(id: string, turns: Turns, busy: boolean) {
+    const at = sentAt(id);
+    const early = turns.active || (at !== undefined && at < turns.deliveredAt);
+    if (!early && !busy) return "";
+    return "Sent" + (at === undefined ? "" : " " + new Date(at).toISOString()) + (early
+      ? " before your reply to their previous DM reached them." : " while you were on other work.") +
+      " It doesn't answer or approve anything you said or asked after that." + (early
+      ? " Nothing you wrote this turn has reached them yet. End with one message covering every owner DM in this turn."
+      : "") + "\n";
   }
 
   async close() {
     await this.queue;
+    await this.config.turns?.close();
     this.db.close();
   }
 }
