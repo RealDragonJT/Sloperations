@@ -163,7 +163,7 @@ Enable coordinator tools and list each trusted environment in `fleet.json`. The 
 
 Give the coordinator these instructions when delegating.
 
-> Ask for a completion callback. As soon as T3 returns a run, call `task_record` with its run ID as `id`, exact thread link as `target`, a short private `summary` and `state` set to `active` or `queued`. If using a distinct stable assignment ID, also pass the actual `runId`. Set `notify: false` at registration for silent work. Check for `saved: true` and `tracked: true`. For the final callback, verify the result and call `notify_owner` with kind `task` and the **same assignment ID**. Use distinct IDs for intermediate blockers. Check `delivery_status` before repeating a report. Never send a second completion under a different ID.
+> Ask for completion and blocker callbacks. When T3 returns a run, call `task_record` with its run ID as `id`, exact thread link as `target`, a short private `summary` and `state` set to `active` or `queued`. If using a distinct stable assignment ID, also pass the actual `runId`. Check for `saved: true` and `tracked: true`. Keep the original ID and target throughout. Give each intermediate blocker a separate stable ID. Check `delivery_status` before retrying. Never send a second completion under a different ID.
 
 For example, an open handoff can be recorded as
 
@@ -171,9 +171,23 @@ For example, an open handoff can be recorded as
 {"id":"run:thread:worker:ordinal:9","target":"t3-thread://v2/workstation/worker","summary":"Review the build","state":"active"}
 ```
 
-The target can also be T3's Markdown link. The run must belong to that thread. Bindings and notification preferences are fixed at registration. A new run needs a new ID. A plain reminder or free-form tracking note remains manual. `tracked: true` confirms that the binding was saved. It does not confirm connectivity.
+The target can also be T3's Markdown link. The run must belong to that thread. A plain reminder or free-form tracking note remains manual. `tracked: true` confirms a saved binding. Connectivity is checked separately.
 
-Every 30 seconds the bridge checks up to eight pending records in rotation. It requests metadata for the latest 50 runs without reading messages. Missing runs, moved threads, unanswered questions, pending child work and failed lookups leave recovery pending. Restore the link or inspect T3 manually if a run has aged out of that window. A newer run never substitutes for the tracked one.
+**Work spanning turns.** Use `deferRecovery: true` from the start for PR watches, deployments and anything requiring a verified result. You can also enable it on an open, unsent handoff before recovery wins. This reserves the final report for the coordinator indefinitely. Review open `tracked_tasks` after a missed callback and verify the actual milestone in T3. Never infer a continuation from the latest run alone.
+
+```json
+{"id":"release-1","target":"t3-thread://v2/workstation/worker","summary":"Verify development rollout","state":"active","runId":"run:thread:worker:ordinal:10","deferRecovery":true}
+```
+
+When a confirmed later run continues that assignment, call `task_record` again with the original ID and target, an open state, the stored run as `previousRunId` and the new `runId`. Skip unrelated runs. Check that the update succeeded. Only after verifying the outcome, close and queue the final report together with `notify_owner` on an independent wake.
+
+```json
+{"id":"release-1","kind":"task","content":"Development rollout verified.","final":{"runId":"run:thread:worker:ordinal:12","outcome":"completed"}}
+```
+
+Use the current bound run and one of `completed`, `failed` or `cancelled`. Keep attachments separate. A stale run or missing final is suppressed. Check the binding and receipt before retrying. A deferred assignment cannot revert to automatic recovery. Reserve `notify: false` for permanently silent work. It suppresses even verified callbacks and cannot be combined with deferral. Existing receipts and silent records stay unchanged.
+
+**Single-run work.** Verify the result and call `notify_owner` with kind `task` and the original ID, omitting `final`. Every 30 seconds the bridge checks up to eight non-deferred records in rotation. It requests metadata for the latest 50 runs without reading messages. Active or queued runs, visible PR watches, missing runs, moved threads, unanswered questions, pending child work and failed lookups leave recovery pending. Restore the link or inspect T3 manually if a run has aged out of that window. A newer run never substitutes for the tracked one.
 
 After a 90-second callback window following a verified terminal timestamp, the bridge saves the exact `outcome` and queues a private fallback in one transaction. The fallback includes only run status and a T3 link. It reports that run's outcome, without inferring project success. Interrupted and rolled-back runs retain those outcomes under the cancelled state. Silent handoffs record the outcome only. The first queued report for a given ID wins, including during quiet hours and across restarts. Discord's limited nonce window still applies if a delivery receipt is lost.
 

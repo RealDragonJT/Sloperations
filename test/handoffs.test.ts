@@ -108,7 +108,9 @@ test("unknown, newer, running, moved, pending and too-recent results never close
     [{ ...terminal, status: "invented" }], [{ ...terminal, completedAt: null }],
     [{ ...terminal, completedAt: new Date(at - 89999).toISOString() }],
   ]) await reconcile(db, source({ ...metadata, recentRuns }), clock);
-  for (const fields of [{ activeRunId: run }, { movedTo: {} }, { pendingRequestCount: 1 },
+  for (const fields of [{ activeRunId: run }, { activeRunId: "newer" }, { status: "queued" },
+    { pullRequests: [{ watching: true }] }, { pullRequests: [{ watchStartedAt: terminal.completedAt }] },
+    { movedTo: {} }, { pendingRequestCount: 1 },
     { blockedOnThreadWait: true }, { pendingBackgroundTasks: [{ kind: "subagent" }] }]) {
     await reconcile(db, source({ ...metadata, thread: { ...thread, ...fields } }), clock);
   }
@@ -121,6 +123,102 @@ test("unknown, newer, running, moved, pending and too-recent results never close
   assert.equal(db.prepare("SELECT * FROM notifications").get(), undefined);
   await reconcile(db, source(), clock);
   assert.equal(db.prepare("SELECT outcome FROM handoffs").get()?.outcome, "completed");
+});
+
+const ordinal = (n: number) => run.replace(/42$/, String(n));
+const verified = (db: DatabaseSync, id: string, runId: string) =>
+  enqueue(db, id, "task", "Activation verified", at, undefined, { runId, outcome: "completed" });
+
+test("runs 77 → 79 → 84 keep one assignment through PR waits, restart and final delivery", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "continued-"));
+  const path = join(dir, "state.sqlite");
+  let db = open(path);
+  try {
+    const id = ordinal(77);
+    const first = { ...task, id, deferRecovery: true };
+    assert.equal(recordTask(db, first).tracked, true);
+    for (const [before, next] of [[77, 79], [79, 84]] as const) {
+      const previousRunId = ordinal(before), runId = ordinal(next);
+      const recentRuns = [{ ...terminal, runId: previousRunId }];
+      for (const fields of [{ pullRequests: [{ watching: true }] }, { activeRunId: runId }, {}]) {
+        await reconcile(db, source({ ...metadata, thread: { ...thread, ...fields }, recentRuns }), clock);
+      }
+      assert.equal(db.prepare("SELECT * FROM notifications").get(), undefined);
+      assert.equal(recordTask(db, { ...task, id, runId }).saved, false);
+      const continuation = { ...task, id, previousRunId, runId };
+      assert.equal(recordTask(db, continuation).tracked, true);
+      assert.equal(recordTask(db, continuation).tracked, true);
+      assert.equal(recordTask(db, { ...task, id: "copy", runId: previousRunId }).saved, false);
+      assert.equal(verified(db, id, previousRunId).status, "suppressed");
+      assert.equal(enqueue(db, runId, "task", "wrong ID", at).status, "suppressed");
+    }
+    db.close();
+    db = open(path);
+    for (const patch of [{ deferRecovery: false }, { state: "completed" }, { notify: false },
+      { previousRunId: ordinal(79), runId: ordinal(90) }, { previousRunId: ordinal(84), runId: ordinal(82) },
+      { previousRunId: ordinal(84), runId: ordinal(90), target: "t3-thread://v2/local/mcp:worker" }]) {
+      assert.equal(recordTask(db, { ...task, id, ...patch }).saved, false);
+    }
+    assert.equal(enqueue(db, id, "task", "progress", at).status, "suppressed");
+    db.exec("CREATE TRIGGER fail BEFORE INSERT ON notifications BEGIN SELECT RAISE(ABORT, 'busy'); END");
+    assert.throws(() => verified(db, id, ordinal(84)));
+    assert.equal(db.prepare("SELECT outcome FROM handoffs").get()?.outcome, null);
+    assert.equal(db.prepare("SELECT state FROM assignments").get()?.state, "active");
+    db.exec("DROP TRIGGER fail");
+    assert.equal(verified(db, id, ordinal(84)).status, "queued");
+    assert.equal(verified(db, id, ordinal(84)).duplicate, true);
+    assert.equal(db.prepare("SELECT state FROM assignments").get()?.state, "completed");
+    assert.equal(db.prepare("SELECT id FROM notifications").get()?.id, id);
+    const sent: string[] = [];
+    await deliver(db, discord(sent), clock);
+    assert.deepEqual(sent, []);
+    db.close();
+    db = open(path);
+    const morning = () => at + 6 * 3600000;
+    await deliver(db, discord(sent), morning);
+    assert.equal(verified(db, id, ordinal(84)).status, "delivered");
+    assert.equal(recordTask(db, first).saved, false);
+    await reconcile(db, source(), morning);
+    await deliver(db, discord(sent), morning);
+    assert.deepEqual(sent, ["Activation verified"]);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("run 86 silence is permanent, deferral during a poll instead preserves the final callback", async t => {
+  const db = open();
+  t.after(() => db.close());
+  const silent = { ...task, id: ordinal(86), notify: false };
+  assert.equal(recordTask(db, silent).tracked, true);
+  const recentRuns = [{ ...terminal, runId: silent.id }];
+  await reconcile(db, source({ ...metadata, recentRuns }), clock);
+  assert.equal(recordTask(db, { ...silent, deferRecovery: true }).saved, false);
+  assert.equal(verified(db, silent.id, silent.id).status, "suppressed");
+  const quiet = { ...silent, id: "silent", runId: ordinal(87) };
+  assert.equal(recordTask(db, quiet).tracked, true);
+  assert.equal(enqueue(db, quiet.runId, "task", "wrong ID", at).status, "suppressed");
+  assert.equal(recordTask(db, task).tracked, true);
+  await reconcile(db, new Map([["remote", new T3(async () => {
+    assert.equal(recordTask(db, { ...task, deferRecovery: true }).tracked, true);
+    return metadata;
+  })]]), clock);
+  assert.equal(db.prepare("SELECT * FROM notifications").get(), undefined);
+  assert.equal(verified(db, run, run).status, "queued");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM notifications").get()?.n, 1);
+});
+
+test("a queued continuation in run history holds ordinary recovery until idle", async t => {
+  const db = open();
+  t.after(() => db.close());
+  recordTask(db, task);
+  const recentRuns = [{ runId: "next", status: "queued" }, terminal];
+  await reconcile(db, source({ ...metadata, recentRuns }), clock);
+  assert.equal(db.prepare("SELECT * FROM notifications").get(), undefined);
+  await reconcile(db, source(), clock);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM notifications").get()?.n, 1);
+  assert.equal(recordTask(db, { ...task, deferRecovery: true }).saved, false);
 });
 
 test("notification persistence and settlement are atomic even across a retry", async t => {

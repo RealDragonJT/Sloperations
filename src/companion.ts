@@ -81,9 +81,10 @@ export function companion(db: DatabaseSync, files?: Attachments) {
     inputSchema: { key },
   }, args => result({ removed: db.prepare("DELETE FROM memories WHERE key=?").run(args.key).changes }));
   server.registerTool("task_record", {
-    description: "Track an open T3 handoff with id=run ID, target=exact thread link. For another stable ID also pass runId. Set notify=false at registration for silent work. Reuse id for the final task DM. Check tracked=true for recovery. Other records are manual.",
+    description: "Register an open handoff by stable id, exact thread link and runId. For multi-run, PR or deployment work set deferRecovery=true. Keep id and target, pass previousRunId and runId for a confirmed continuation. Finish deferred work via notify_owner with final. notify=false means permanent silence. Check tracked=true. Other records are manual.",
     inputSchema: { id: key, target: z.string().trim().min(1).max(1024), summary: note, state,
-      runId: key.optional(), notify: z.boolean().optional() },
+      runId: key.optional(), notify: z.boolean().optional(), deferRecovery: z.boolean().optional(),
+      previousRunId: key.optional() },
   }, args => result(recordTask(db, args)));
   server.registerTool("tracked_tasks", {
     description: "Read saved tracking notes. Defaults to open tasks. Verify live T3 status before claiming an outcome.",
@@ -91,14 +92,16 @@ export function companion(db: DatabaseSync, files?: Attachments) {
   }, args => {
     const filter = args.id ? "id=?" : args.state ? "state=?" : "state IN ('queued','active','blocked')";
     const value = args.id ?? args.state;
-    return result(db.prepare(`SELECT assignments.*,runId,environmentId,threadId,notify,outcome
+    return result(db.prepare(`SELECT assignments.*,runId,environmentId,threadId,notify,outcome,
+      EXISTS(SELECT 1 FROM deferred_runs WHERE id=assignments.id) AS deferRecovery
       FROM assignments LEFT JOIN handoffs USING(id) WHERE ${filter} ORDER BY updated DESC,id LIMIT 10 OFFSET ?`)
       .all(...(value ? [value] : []), args.offset));
   });
   server.registerTool("notify_owner", {
-    description: "Queue one private DM on an independent wake. Use the exact task_record ID for a final task report and retries, separate IDs for blockers. Never echo a direct DM reply. Reminder is only for explicit owner reminders due now. Task reports respect quiet hours. Social messages are optional and rate limited.",
-    inputSchema: { id: key, kind: z.enum(["reminder", "task", "social"]), content: z.string().trim().min(1).max(1900) },
-  }, args => result(enqueue(db, args.id, args.kind, args.content)));
+    description: "Queue a private DM on an independent wake. For deferred tasks only, verify the full outcome and include final with current runId and outcome to close and queue together. Use original assignment ID for final and retries, separate IDs for blockers. Never echo a direct DM reply. Reminders only when explicitly requested and due. Tasks respect quiet hours. Social DMs are rate limited.",
+    inputSchema: { id: key, kind: z.enum(["reminder", "task", "social"]), content: z.string().trim().min(1).max(1900),
+      final: z.object({ runId: key, outcome: z.enum(["completed", "failed", "cancelled"]) }).optional() },
+  }, args => result(enqueue(db, args.id, args.kind, args.content, Date.now(), undefined, args.final)));
   server.registerTool("delivery_status", {
     description: "Check for a Discord delivery receipt by notification ID. Queued does not mean sent.",
     inputSchema: { id: key },
