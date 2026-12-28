@@ -22,8 +22,18 @@ export type Message = {
   webhook_id?: string;
   author: { id: string; bot?: boolean };
   message_reference?: { type?: number; message_id?: string; channel_id?: string; guild_id?: string };
+  message_snapshots?: { message?: { attachments?: Attachment[] } }[];
   content: string;
 };
+
+// Forwarded files keep the CDN path of the channel they came from.
+export function attached(event: Message): Attachment[] {
+  const own = (Array.isArray(event.attachments) ? event.attachments : []).map(a => ({ ...a, origin: event.channel_id }));
+  const ref = event.message_reference;
+  if (ref?.type !== 1 || !Array.isArray(event.message_snapshots)) return own;
+  return own.concat(event.message_snapshots.flatMap(s => Array.isArray(s?.message?.attachments) ? s.message.attachments : [])
+    .map(a => ({ ...a, origin: String(ref.channel_id) })));
+}
 
 export function ownerReply(owner: Owner, event: Message) {
   const ref = event.message_reference;

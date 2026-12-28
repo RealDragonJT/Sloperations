@@ -5,7 +5,7 @@ import { Bridge, type Source } from "./bridge.js";
 import { Panels } from "./panel.js";
 import { onControl } from "./interactions.js";
 import { Coordinator, isOwnerDM } from "./coordinator.js";
-import { body, type Discord, type Message } from "./discord.js";
+import { attached, body, type Discord, type Message } from "./discord.js";
 import { cli, localMcp } from "./host.js";
 import { T3 } from "./t3.js";
 import { publisher } from "./publish.js";
@@ -215,18 +215,16 @@ async function start() {
       try { noteDM(store, owner, event); }
       catch { log("Could not record DM activity"); }
     }
-    if (event.type === 19 && event.attachments?.length) {
-      return send("Send files as a new DM, separately from question replies.");
-    }
-    if (event.type === 19) {
+    const files = attached(event).length > 0;
+    if (event.type === 19 && !files) {
       const outcome = await bridge.reply(event);
       if (outcome === "invalid") await send("That choice isn't available. Reply to the original question.");
       if (outcome === "denied") await send("T3 rejected my access to this thread. Please answer in T3.");
       if (outcome === "ignored") await send("That reply has no open question. Send a new DM to chat.");
       return;
     }
-    if (event.type !== 0 || event.message_reference) return;
-    if (!event.attachments?.length && event.content.trim() === "!status") {
+    if (!files && (event.type !== 0 || event.message_reference)) return;
+    if (!files && event.content.trim() === "!status") {
       return send("Discord connected · " + machine + (synced ? " · T3 connected" : " · T3 sync pending"));
     }
     await coordinator.receive(event, send);
