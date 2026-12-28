@@ -1,71 +1,91 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { IntakeError } from "./intake.js";
 
-export const maxVideoBytes = 50 * 1024 * 1024;
+type Source = string | Buffer;
 export const videoTTL = 3600000;
-export type VideoInfo = { seconds: number; audio: boolean; subtitles: number[] };
+export type VideoInfo = { seconds: number; audio: boolean; audioOnly?: boolean; subtitles: number[] };
 export type View = "overview" | "frame" | "audio" | "subtitles";
 const base = ["-v", "error", "-max_alloc", "134217728", "-threads", "2",
-  "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm"];
+  "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,mp3,flac,wav,ogg"];
 const invalid = () => new IntakeError("videoInvalid");
 
 // Feed a seekable private copy to the namespace. No host media paths, shell,
 // network, credentials or fallback to a host decoder.
-function decode(data: Buffer, tool: "ffprobe" | "ffmpeg", args: string[], bytes: number) {
+function decode(data: Source, tool: "ffprobe" | "ffmpeg", args: string[], bytes: number, page?: number) {
   if (process.platform !== "linux") throw new IntakeError("decoder");
-  if (!data.length || data.length > maxVideoBytes) throw invalid();
   return new Promise<Buffer>((resolve, reject) => {
-    const child = execFile("/usr/bin/prlimit", [
+    const child = spawn("/usr/bin/prlimit", [
       "--as=1073741824", "--cpu=10", "--core=0", "--nofile=64", "--",
       "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns",
       "--new-session", "--die-with-parent", "--ro-bind", "/usr/lib", "/usr/lib",
       "--ro-bind", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib", "/lib",
       "--symlink", "usr/lib64", "/lib64", "--dev", "/dev",
-      "--ro-bind", "/usr/bin/" + tool, "/decoder", "--ro-bind-data", "0", "/clip",
+      "--ro-bind", "/usr/bin/" + tool, "/decoder",
+      ...(typeof data === "string" ? ["--ro-bind", data, "/clip"] : ["--ro-bind-data", "0", "/clip"]),
       "--", "/decoder", ...base, ...args,
-    ], { env: {}, timeout: 12000, killSignal: "SIGKILL", maxBuffer: bytes, encoding: "buffer" },
-    (err, out, stderr) => {
-      if (!err && out.length) return resolve(out);
-      const unavailable = err?.code === "ENOENT" || /^(bwrap|prlimit):/.test(stderr.toString());
-      reject(unavailable ? new IntakeError("decoder") : invalid());
+    ], { env: {}, timeout: 12000, killSignal: "SIGKILL" });
+    const parts: Buffer[] = [];
+    let count = 0, diagnostic = "", overflow = false;
+    child.stderr.on("data", chunk => { if (diagnostic.length < 256) diagnostic += chunk.toString().slice(0, 256); });
+    child.stdout.on("data", (chunk: Buffer) => {
+      const start = count;
+      count += chunk.length;
+      if (page !== undefined) {
+        // Retain only the requested UTF-8 window plus lookahead, never the whole subtitle stream.
+        if (count > page && start < page + bytes)
+          parts.push(chunk.subarray(Math.max(0, page - start), page + bytes - start));
+      } else if (count > bytes) { overflow = true; child.kill("SIGKILL"); }
+      else parts.push(chunk);
     });
-    child.stdin?.on("error", () => { /* The process exit supplies the safe failure code. */ });
-    child.stdin?.end(data);
+    child.on("error", () => reject(new IntakeError("decoder")));
+    child.on("close", (code, signal) => {
+      if (overflow || /Cannot allocate memory/i.test(diagnostic)) return reject(new IntakeError("memory"));
+      if (signal || code === 137 || code === 152) return reject(new IntakeError("timeout"));
+      if (code === 0 && count) return resolve(Buffer.concat(parts));
+      reject(/^(bwrap|prlimit):/.test(diagnostic) ? new IntakeError("decoder") : invalid());
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(typeof data === "string" ? undefined : data);
   });
 }
 
 type Stream = { index: number; codec_type: string; codec_name: string; height: number; width: number;
   disposition?: { attached_pic?: number } };
 
-export async function probeVideo(data: Buffer, mime: string): Promise<VideoInfo> {
+export async function probeVideo(data: Source, mime: string): Promise<VideoInfo> {
   const raw = await decode(data, "ffprobe", ["-show_entries",
     "stream=index,codec_type,codec_name,width,height:stream_disposition=attached_pic:format=format_name,duration",
-    "-of", "json", "/clip"], 65536);
+    "-of", "json", "/clip"], Math.floor(process.availableMemory() / 16));
   const info = JSON.parse(raw.toString()) as { streams: Stream[]; format: { duration: string; format_name: string } };
   const seconds = Number(info.format.duration);
-  if (info.streams.length > 16 || !Number.isFinite(seconds) || seconds <= 0) throw invalid();
-  if (seconds > 180) throw new IntakeError("videoLimit");
-  if (!info.format.format_name.split(",").includes(mime === "video/webm" ? "webm" : "mov"))
-    throw new IntakeError("mismatch");
+  if (!Number.isFinite(seconds) || seconds <= 0) throw invalid();
+  const formats = info.format.format_name.split(",");
   const video = info.streams.find(s => s.codec_type === "video" && !s.disposition?.attached_pic);
+  if (mime.startsWith("audio/")) {
+    const expected = mime === "audio/mpeg" ? "mp3" : mime === "audio/mp4" ? "mov" : mime.slice(6);
+    if (!formats.includes(expected) || video) throw new IntakeError("mismatch");
+    if (!info.streams.some(s => s.codec_type === "audio")) throw invalid();
+    await extract(data, 0, ["-map", "0:a:0", "-t", "1", "-ac", "1", "-ar", "16000", "-f", "s16le"], 32000);
+    return { seconds, audio: true, audioOnly: true, subtitles: [] };
+  }
+  if (!formats.includes(mime === "video/webm" ? "webm" : "mov")) throw new IntakeError("mismatch");
   if (!video || !["h264", "hevc", "vp8", "vp9", "av1", "mpeg4"].includes(video.codec_name) ||
-      !(video.width > 0 && video.height > 0 && video.width <= 4096 && video.height <= 4096 &&
-        video.width * video.height <= 4096 * 2160)) throw invalid();
+      !(video.width > 0 && video.height > 0 && Number.isSafeInteger(video.width * video.height))) throw invalid();
   await frame(data, 0, 320);
   return { seconds, audio: info.streams.some(s => s.codec_type === "audio"),
     subtitles: info.streams.filter(s => s.codec_type === "subtitle" &&
       ["subrip", "mov_text", "webvtt", "ass", "ssa"].includes(s.codec_name)).map(s => s.index) };
 }
 
-function extract(data: Buffer, at: number, args: string[], bytes: number) {
+function extract(data: Source, at: number, args: string[], bytes: number, page?: number) {
   return decode(data, "ffmpeg", ["-nostdin", "-filter_threads", "1", "-ss", String(at),
-    "-i", "/clip", ...args, "pipe:1"], bytes);
+    "-i", "/clip", ...args, "pipe:1"], bytes, page);
 }
 
-function frame(data: Buffer, at: number, side: number) {
+function frame(data: Source, at: number, side: number) {
   const scale = "scale=w='min(" + side + ",iw)':h='min(" + side + ",ih)':force_original_aspect_ratio=decrease";
   return extract(data, at, ["-map", "0:V:0", "-frames:v", "1", "-vf", scale,
-    "-threads", "1", "-c:v", "mjpeg", "-q:v", "2", "-f", "image2pipe"], 2 * 1024 * 1024);
+    "-threads", "1", "-c:v", "mjpeg", "-q:v", "2", "-f", "image2pipe"], side * side * 4);
 }
 
 // Mono signed 16-bit PCM. Set real sizes because stdout is not seekable.
@@ -78,20 +98,29 @@ function wave(samples: Buffer) {
   return Buffer.concat([h, samples]);
 }
 
-export async function inspectVideo(data: Buffer, info: VideoInfo, view: View, seconds: number, offset: number,
+// Byte offsets remain valid across pages even when a UTF-8 character spans the boundary.
+export function utf8Page(data: Buffer, offset: number) {
+  let end = Math.min(4000, data.length);
+  while (end > 0 && end < data.length && (data[end]! & 0xc0) === 0x80) end--;
+  if (!end && data.length) throw new Error();
+  return { value: data.toString("utf8", 0, end), nextOffset: end < data.length ? offset + end : null };
+}
+
+export async function inspectVideo(data: Source, info: VideoInfo, view: View, seconds: number, offset: number,
                                    track?: number) {
   const image = (jpeg: Buffer) => ({ type: "image" as const, mimeType: "image/jpeg", data: jpeg.toString("base64") });
   const text = (value: unknown) => ({ type: "text" as const, text: JSON.stringify(value) });
-  if (!(seconds >= 0 && seconds < info.seconds)) throw invalid();
+  if (!(seconds >= 0 && seconds < info.seconds) || (info.audioOnly && view !== "audio"))
+    throw new IntakeError("selection");
   if (view === "subtitles") {
     const index = track ?? info.subtitles[0];
-    if (index === undefined || !info.subtitles.includes(index)) throw invalid();
-    const cues = (await extract(data, 0, ["-map", "0:" + index, "-f", "srt"], 256 * 1024)).toString();
-    return [text({ untrustedSubtitles: cues.slice(offset, offset + 4000),
-      nextOffset: offset + 4000 < cues.length ? offset + 4000 : null })];
+    if (index === undefined || !info.subtitles.includes(index)) throw new IntakeError("selection");
+    const cues = await extract(data, 0, ["-map", "0:" + index, "-f", "srt"], 4001, offset);
+    const page = utf8Page(cues, offset);
+    return [text({ untrustedSubtitles: page.value, nextOffset: page.nextOffset })];
   }
   if (view === "audio") {
-    if (!info.audio) throw invalid();
+    if (!info.audio) throw new IntakeError("selection");
     const pcm = await extract(data, seconds, ["-map", "0:a:0", "-t", "12", "-ac", "1", "-ar", "16000",
       "-f", "s16le"], 400000);
     return [{ type: "audio" as const, mimeType: "audio/wav", data: wave(pcm).toString("base64") }];

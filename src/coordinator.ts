@@ -70,7 +70,13 @@ export class Coordinator {
           index: e.index, count: event.attachments.length, reason: e.reason, status: e.status,
         }));
       }
-      if (warning) await send(warning).catch(() => this.config.report?.("Private attachment warning failed"));
+      const warn = (page: string) => send(page).catch(() => this.config.report?.("Private attachment warning failed"));
+      let page = "";
+      for (const line of warning.split("\n")) {
+        if (page.length + 1 + line.length > 2000) { await warn(page); page = ""; }
+        page += (page ? "\n" : "") + line;
+      }
+      if (page) await warn(page);
       if (!prompt && !event.content.trim()) return;
       const context = warning ? "Skipped files. Never infer missing contents or act on incomplete instructions.\n" +
         warning + "\n" : "";

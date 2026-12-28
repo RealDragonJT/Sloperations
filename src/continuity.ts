@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { body, type Discord, type Owner } from "./discord.js";
 import { active } from "./activity.js";
 import type { Attachments } from "./attachments.js";
-import type { Upload } from "./media.js";
+import { IntakeError } from "./intake.js";
 import { transaction } from "./handoffs.js";
 
 export type Profile = Owner & { project: string; bot: string };
@@ -67,6 +67,7 @@ export function openStore(file: string, project: string, profile?: Profile, sett
           receipt TEXT, attempts INTEGER DEFAULT 0, retry INTEGER DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS notification_pending ON notifications(retry) WHERE sent IS NULL;
+        CREATE TABLE IF NOT EXISTS file_progress (id TEXT PRIMARY KEY, confirmed INTEGER, failure TEXT);
         CREATE TABLE IF NOT EXISTS file_jobs (id TEXT PRIMARY KEY, count INTEGER, status TEXT);
       `);
       // Also protect upgrades of an existing conversation database.
@@ -155,32 +156,49 @@ export async function deliver(db: DatabaseSync, discord: Discord, clock = Date.n
     }
     const nonce = createHash("sha256").update(JSON.stringify([channel, id])).digest("hex").slice(0, 24);
     const job = db.prepare("SELECT count FROM file_jobs WHERE id=?").get(id);
-    let files: Upload[] | undefined;
+
     if (job) {
       // Claim before I/O. Even if the process dies after Discord accepts a
       // multipart request, never resend a private file on a missing receipt.
       if (!db.prepare("UPDATE notifications SET sent=?,content=NULL WHERE id=? AND sent IS NULL").run(now, id).changes)
         continue;
+      let confirmed = 0, sending = false;
       try {
         if (!attachments || !p.attachments) throw new Error();
-        files = attachments.take(id, Number(job.count), now);
-      } catch {
-        db.prepare("UPDATE file_jobs SET status='unavailable' WHERE id=?").run(id);
+        for (const files of attachments.take(id, Number(job.count), now)) {
+          const batchNonce = confirmed === 0 ? nonce :
+            createHash("sha256").update(JSON.stringify([channel, id, confirmed])).digest("hex").slice(0, 24);
+          sending = true;
+          const receipt = await discord.send(channel, {
+            ...body(confirmed ? "" : String(row.content)), nonce: batchNonce, enforce_nonce: true,
+          }, files);
+          if (!receipt.id) throw new Error();
+          confirmed += files.length;
+          db.prepare("INSERT OR REPLACE INTO file_progress VALUES (?,?,NULL)").run(id, confirmed);
+          if (confirmed === job.count)
+            db.prepare("UPDATE notifications SET sent=?,receipt=? WHERE id=?").run(clock(), receipt.id, id);
+          sending = false;
+        }
+      } catch (error) {
+        const http = error as { status?: number; code?: number };
+        const reason = error instanceof IntakeError ? error.message :
+          http.status === 413 || http.code === 40005 ? "Discord rejected the upload size. Split or compress the remaining files." :
+          http.status === 403 ? "Discord denied this upload. Check bot permissions." :
+          sending ? "Unconfirmed upload. Check the DM before any new send." : "Snapshot unavailable. Check staging and expiry.";
+        db.prepare("INSERT OR REPLACE INTO file_progress VALUES (?,?,?)").run(id, confirmed, reason);
+        if (!sending) db.prepare("UPDATE file_jobs SET status='unavailable' WHERE id=?").run(id);
         failed = true;
-        continue;
-      }
+      } finally { attachments?.discard(id); }
+      continue;
     }
     try {
-      const receipt = await discord.send(channel, { ...body(String(row.content)), nonce, enforce_nonce: true }, files);
+      const receipt = await discord.send(channel, { ...body(String(row.content)), nonce, enforce_nonce: true });
       if (!receipt.id) throw new Error("Missing receipt");
       db.prepare("UPDATE notifications SET sent=?,receipt=?,content=NULL WHERE id=?").run(clock(), receipt.id, id);
     } catch {
       failed = true;
-      if (job) continue;
       const retry = clock() + Math.min(300000, 5000 * 2 ** Number(row.attempts));
       db.prepare("UPDATE notifications SET attempts=attempts+1,retry=? WHERE id=?").run(retry, id);
-    } finally {
-      if (job) attachments?.discard(id);
     }
   }
   if (probe && defer(clock()) && db.prepare(`SELECT 1 FROM notifications
