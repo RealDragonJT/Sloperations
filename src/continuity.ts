@@ -155,29 +155,38 @@ export async function deliver(db: DatabaseSync, discord: Discord, clock = Date.n
       continue;
     }
     const nonce = createHash("sha256").update(JSON.stringify([channel, id])).digest("hex").slice(0, 24);
-    const job = db.prepare("SELECT count FROM file_jobs WHERE id=?").get(id);
+    const job = db.prepare(`SELECT count, COALESCE(confirmed,0) AS confirmed FROM file_jobs
+      LEFT JOIN file_progress USING(id) WHERE id=?`).get(id);
 
     if (job) {
-      // Claim before I/O. Even if the process dies after Discord accepts a
-      // multipart request, never resend a private file on a missing receipt.
-      if (!db.prepare("UPDATE notifications SET sent=?,content=NULL WHERE id=? AND sent IS NULL").run(now, id).changes)
-        continue;
-      let confirmed = 0, sending = false;
+      let confirmed = Number(job.confirmed), sending = false;
       try {
         if (!attachments || !p.attachments) throw new Error();
-        for (const files of attachments.take(id, Number(job.count), now)) {
+        for (const batch of attachments.take(id, Number(job.count) - confirmed, now)) {
+          const at = clock();
+          if (defer(at)) break;
+          if (batch.expires <= at) throw new Error();
+          // Each message needs its own claim. A lost receipt must never replay a private upload.
+          if (!db.prepare("UPDATE notifications SET sent=?,content=NULL WHERE id=? AND sent IS NULL")
+            .run(at, id).changes) break;
           const batchNonce = confirmed === 0 ? nonce :
             createHash("sha256").update(JSON.stringify([channel, id, confirmed])).digest("hex").slice(0, 24);
           sending = true;
           const receipt = await discord.send(channel, {
             ...body(confirmed ? "" : String(row.content)), nonce: batchNonce, enforce_nonce: true,
-          }, files);
+          }, batch.files);
           if (!receipt.id) throw new Error();
-          confirmed += files.length;
-          db.prepare("INSERT OR REPLACE INTO file_progress VALUES (?,?,NULL)").run(id, confirmed);
-          if (confirmed === job.count)
-            db.prepare("UPDATE notifications SET sent=?,receipt=? WHERE id=?").run(clock(), receipt.id, id);
+          confirmed += batch.files.length;
+          // Requeue only after the receipt, progress and remaining snapshots agree.
+          transaction(db, () => {
+            batch.clear();
+            db.prepare("INSERT OR REPLACE INTO file_progress VALUES (?,?,NULL)").run(id, confirmed);
+            if (confirmed === job.count)
+              db.prepare("UPDATE notifications SET sent=?,receipt=? WHERE id=?").run(clock(), receipt.id, id);
+            else db.prepare("UPDATE notifications SET sent=NULL WHERE id=?").run(id);
+          });
           sending = false;
+          if (confirmed < Number(job.count) && defer(clock())) break;
         }
       } catch (error) {
         const http = error as { status?: number; code?: number };
@@ -186,9 +195,13 @@ export async function deliver(db: DatabaseSync, discord: Discord, clock = Date.n
           http.status === 403 ? "Discord denied this upload. Check bot permissions." :
           sending ? "Unconfirmed upload. Check the DM before any new send." : "Snapshot unavailable. Check staging and expiry.";
         db.prepare("INSERT OR REPLACE INTO file_progress VALUES (?,?,?)").run(id, confirmed, reason);
-        if (!sending) db.prepare("UPDATE file_jobs SET status='unavailable' WHERE id=?").run(id);
+        if (!sending) {
+          db.prepare("UPDATE notifications SET sent=?,content=NULL WHERE id=?").run(clock(), id);
+          db.prepare("UPDATE file_jobs SET status='unavailable' WHERE id=?").run(id);
+        }
+        attachments?.discard(id);
         failed = true;
-      } finally { attachments?.discard(id); }
+      }
       continue;
     }
     try {

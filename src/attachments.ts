@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { constants, copyFileSync, rmSync, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { transaction } from "./handoffs.js";
 import { settings } from "./continuity.js";
 import { checkBatch, download, discordRequestBytes, format, sensitive, validate, type Attachment, type Upload } from "./media.js";
 
@@ -231,17 +230,28 @@ export class Attachments {
     } catch (e) { discard(); throw e; }
   }
 
-  *take(id: string, count: number, now: number): Generator<Upload[]> {
-    const rows = this.db.prepare("SELECT token,length(data) AS size FROM media.files WHERE job=? AND expires>? ORDER BY rowid")
+  *take(id: string, count: number, now: number) {
+    const rows = this.db.prepare("SELECT token,expires,length(data) AS size FROM media.files WHERE job=? AND expires>? ORDER BY rowid")
       .all(id, now);
     if (!count || rows.length !== count) throw new Error();
     const get = this.db.prepare("SELECT name,type,data FROM media.files WHERE token=? AND job=? AND expires>?");
-    let batch: Upload[] = [], bytes = 0;
+    const remove = this.db.prepare("DELETE FROM media.files WHERE token=? AND job=?");
+    function snapshot(files: Upload[], start: number) {
+      const items = rows.slice(start, start + files.length);
+      return {
+        files, expires: Math.min(...items.map(row => Number(row.expires))),
+        clear() {
+          for (const row of items) remove.run(row.token!, id);
+        },
+      };
+    }
+    let batch: Upload[] = [], bytes = 0, start = 0;
     for (const row of rows) {
       // Leave space for multipart boundaries, filenames and the caption. Discord
       // can still reject individual files based on the bot's current entitlement.
       if (batch.length && (batch.length === 10 || bytes + Number(row.size) + 65536 > discordRequestBytes)) {
-        yield batch;
+        yield snapshot(batch, start);
+        start += batch.length;
         batch = [];
         bytes = 0;
       }
@@ -252,7 +262,7 @@ export class Attachments {
         data: Buffer.from(item.data.buffer, item.data.byteOffset, item.data.byteLength) });
       bytes += item.data.length;
     }
-    if (batch.length) yield batch;
+    if (batch.length) yield snapshot(batch, start);
   }
 
   discard(id: string) {

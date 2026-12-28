@@ -576,3 +576,47 @@ test("Discord REST surfaces a real loopback HTTP 413 and never replays the snaps
   await deliver(db, discord, now, undefined, files);
   assert.equal(requests, 1);
 });
+
+test("quiet hours between batches pause only the unsent files and resume across a restart", async t => {
+  const { files, connect, call, db, path } = setup(t);
+  await connect();
+  const names = Array.from({ length: 13 }, (_, i) => "item" + i + ".txt");
+  for (const name of names) writeFileSync(join(files.folder, name), name);
+  const id = "overnight";
+  await call("send_owner_files", { id, names, caption: "One caption" });
+  let now = new Date().setUTCHours(22, 59, 59, 0);
+  if (now > Date.now()) now -= 86400000;
+  const sent: string[] = [], captions: string[] = [], nonces = new Set<string>();
+  const service = { async send(_channel: string, body: { content: string; nonce: string },
+    uploads?: { name: string; data: Buffer }[]) {
+    captions.push(body.content);
+    nonces.add(body.nonce);
+    for (const file of uploads!) {
+      assert.equal(file.data.toString(), file.name);
+      sent.push(file.name);
+    }
+    now += 2000;
+    return { id: String(sent.length), content: "" };
+  }, async edit() {} };
+  await deliver(db, service, () => now, undefined, files);
+  assert.equal(sent.length, 10);
+  const progress = await call("delivery_status", { id });
+  assert.deepEqual([progress.status, progress.confirmed, progress.total], ["queued", 10, 13]);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM media.files WHERE job=?").get(id)?.n, 3);
+  const resumed = openStore(path, profile.project);
+  try {
+    const pending = new Attachments(resumed, path);
+    await deliver(resumed, service, () => now, undefined, pending);
+    assert.equal(sent.length, 10);
+    writeFileSync(join(files.folder, names[10]!), "changed");
+    now += 8 * 3600000;
+    await deliver(resumed, service, () => now, undefined, pending);
+    await deliver(resumed, service, () => now, undefined, pending);
+    assert.deepEqual(sent, names);
+    assert.deepEqual(captions, ["One caption", ""]);
+    assert.equal(nonces.size, 2);
+    const done = await call("delivery_status", { id });
+    assert.deepEqual([done.status, done.confirmed], ["delivered", 13]);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM media.files WHERE job=?").get(id)?.n, 0);
+  } finally { resumed.close(); }
+});
