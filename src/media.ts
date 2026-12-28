@@ -1,3 +1,5 @@
+import { IntakeError } from "./intake.js";
+import { maxVideoBytes, probeVideo, type VideoInfo } from "./video.js";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -12,7 +14,10 @@ export function checkBatch(sizes: number[]) {
 }
 
 function mime(header?: string | null) {
-  return header?.split(";")[0]?.trim().toLowerCase();
+  const value = header?.split(";")[0]?.trim().toLowerCase();
+  if (value === "image/jpg" || value === "image/pjpeg") return "image/jpeg";
+  if (value === "image/x-png") return "image/png";
+  return value;
 }
 
 export function format(name: string, ...headers: (string | null | undefined)[]) {
@@ -27,36 +32,74 @@ export function format(name: string, ...headers: (string | null | undefined)[]) 
   return type;
 }
 
+export function incoming(file: Attachment, video: boolean) {
+  const ext = /\.([a-z0-9]+)$/i.exec(file.filename)?.[1]?.toLowerCase();
+  const declared = mime(file.content_type);
+  if (ext && ["mp4", "mov", "m4v", "webm"].includes(ext)) {
+    if (!video) throw new IntakeError("videoDisabled");
+    return ext === "webm" ? "video/webm" : ext === "mov" ? "video/quicktime" : "video/mp4";
+  }
+  // Clipboard uploads may lack an extension. Require a specific image MIME
+  // and confirm both the CDN metadata and the actual decoded format.
+  if (!ext && declared && /^image\/(?:png|jpeg|webp)$/.test(declared)) return declared;
+  try { return format(file.filename); } catch { throw new IntakeError("unsupported"); }
+}
+
+function verifyType(file: Attachment, type: string, header?: string | null) {
+  const value = mime(header);
+  if (!value || value === "application/octet-stream" || value === type) return;
+  if (type === "text/plain") {
+    try { format(file.filename, value); return; } catch { /* mismatch */ }
+  }
+  if (type === "video/mp4" && value === "video/x-m4v") return;
+  throw new IntakeError("mismatch");
+}
+
 // Never log URL, response body, filenames or fetch exceptions. Gateway metadata
 // alone selects the CDN endpoint. Redirects never receive a signed query.
-export async function download(file: Attachment, channel: string, request = fetch) {
-  checkBatch([file.size]);
+export async function download(file: Attachment, channel: string, request = fetch, video = false):
+    Promise<{ data: Buffer; type: string; video?: VideoInfo }> {
+  const type = incoming(file, video);
+  const clip = type.startsWith("video/");
+  if (!Number.isSafeInteger(file.size) || file.size <= 0) throw new IntakeError("empty");
+  if (file.size > (clip ? maxVideoBytes : 8 * MiB)) throw new IntakeError(clip ? "videoLimit" : "size");
+  if (type === "text/plain" && file.size > MiB / 2) throw new IntakeError("textSize");
+  if (!URL.canParse(file.url)) throw new IntakeError("address");
   const url = new URL(file.url);
   const path = /^\/attachments\/(\d{15,22})\/(\d{15,22})\/[^/]+$/.exec(url.pathname);
   if (url.origin !== "https://cdn.discordapp.com" || url.username || url.password || url.hash ||
-      !path || path[1] !== channel || path[2] !== file.id || /%2f|%5c/i.test(url.pathname)) throw new Error();
-  const type = format(file.filename, file.content_type);
-  if (type === "text/plain" && file.size > MiB / 2) throw new Error();
-  const response = await request(url, { redirect: "error", credentials: "omit", signal: AbortSignal.timeout(15000) });
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error();
+      !path || path[1] !== channel || path[2] !== file.id || /%2f|%5c/i.test(url.pathname)) throw new IntakeError("address");
+  verifyType(file, type, file.content_type);
+  const data = Buffer.alloc(file.size);
   try {
-    const length = response.headers.get("content-length");
-    if (response.status !== 200 || response.redirected || (length !== null && Number(length) !== file.size))
-      throw new Error();
-    format(file.filename, response.headers.get("content-type"));
-    const data = Buffer.alloc(file.size);
-    let offset = 0;
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (offset + value.length > data.length) throw new Error();
-      data.set(value, offset);
-      offset += value.length;
-    }
-    if (offset !== data.length) throw new Error();
-    return validate(data, type, false);
-  } finally { await reader.cancel().catch(() => {}); }
+    const response = await request(url, { redirect: "error", credentials: "omit",
+      headers: { "accept-encoding": "identity" }, signal: AbortSignal.timeout(clip ? 45000 : 15000) });
+    const reader = response.body?.getReader();
+    try {
+      if (response.status !== 200 || response.redirected || !reader) throw new IntakeError("download", response.status);
+      const length = response.headers.get("content-length");
+      const encoding = response.headers.get("content-encoding");
+      if ((!encoding || encoding === "identity") && length !== null && Number(length) !== file.size)
+        throw new IntakeError("length");
+      verifyType(file, type, response.headers.get("content-type"));
+      let offset = 0;
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (offset + value.length > data.length) throw new IntakeError("length");
+        data.set(value, offset);
+        offset += value.length;
+      }
+      if (offset !== data.length) throw new IntakeError("length");
+    } finally { await reader?.cancel().catch(() => {}); }
+  } catch (e) { throw e instanceof IntakeError ? e : new IntakeError("download"); }
+  try {
+    if (clip) return { data, type, video: await probeVideo(data, type) };
+    return await validate(data, type, false);
+  } catch (e) {
+    if (e instanceof IntakeError) throw e;
+    throw new IntakeError(clip ? "videoInvalid" : type.startsWith("image/") ? "image" : "document");
+  }
 }
 
 function pdfText(data: Buffer) {

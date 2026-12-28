@@ -72,7 +72,7 @@ async function start() {
   const store = process.env.COORDINATOR_TOOLS === "true"
     ? openStore(file, project, { ...owner, project, bot: botId }, policy(process.env)) : undefined;
   const attachments = store && process.env.COORDINATOR_ATTACHMENTS === "true"
-    ? new Attachments(store, file) : undefined;
+    ? new Attachments(store, file, process.env.COORDINATOR_VIDEO === "true") : undefined;
   const discord: Discord = {
     send: sendPrivate(client.rest, dm.id),
     async edit(channel, id, payload) {
@@ -83,6 +83,7 @@ async function start() {
   let initialized = false;
   const coordinator = new Coordinator(file, {
     attachments,
+    report: log,
     compact: !!store,
     eventsReady: () => initialized,
     ...owner, project, provider: setting("T3_PROVIDER"), model: setting("T3_MODEL"),
