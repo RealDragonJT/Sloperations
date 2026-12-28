@@ -18,7 +18,7 @@ function binding(task: Assignment) {
   return { environmentId: parts[1]!, threadId: parts[2]!, runId };
 }
 
-function transaction<T>(db: DatabaseSync, work: () => T): T {
+export function transaction<T>(db: DatabaseSync, work: () => T): T {
   db.exec("BEGIN IMMEDIATE");
   try {
     const value = work();
