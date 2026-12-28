@@ -114,7 +114,8 @@ test("an owner DM waits for a concurrent tool write and is processed once", asyn
   const writer = new Worker(`
     const { parentPort, workerData } = require("node:worker_threads");
     const db = new (require("node:sqlite").DatabaseSync)(workerData);
-    db.exec("BEGIN IMMEDIATE");
+    // Match the live companion's lock handling on both sides of the race.
+    db.exec("PRAGMA busy_timeout=5000; BEGIN IMMEDIATE");
     parentPort.postMessage("locked");
     setTimeout(() => { db.exec("COMMIT"); db.close(); }, 150);
   `, { eval: true, workerData: file });
