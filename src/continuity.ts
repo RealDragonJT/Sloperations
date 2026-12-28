@@ -2,20 +2,24 @@ import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { body, type Discord, type Owner } from "./discord.js";
 import { active } from "./activity.js";
+import type { Attachments } from "./attachments.js";
+import type { Upload } from "./media.js";
+import { transaction } from "./handoffs.js";
 
 export type Profile = Owner & { project: string; bot: string };
-export type Policy = { zone: string; quiet?: [number, number]; social: boolean };
+export type Policy = { zone: string; quiet?: [number, number]; social: boolean; attachments?: boolean };
 
 export function policy(env: NodeJS.ProcessEnv): Policy {
   const zone = env.COORDINATOR_TIMEZONE || "UTC";
   new Intl.DateTimeFormat("en", { timeZone: zone });
   const hours = env.COORDINATOR_QUIET_HOURS;
   const social = env.COORDINATOR_SOCIAL === "true";
-  if (!hours) return { zone, social };
+  const files = env.COORDINATOR_ATTACHMENTS === "true" ? { attachments: true } : {};
+  if (!hours) return { zone, social, ...files };
   if (!/^([01]?\d|2[0-3])-([01]?\d|2[0-3])$/.test(hours)) throw new Error("Invalid quiet hours");
   const [a, b] = hours.split("-").map(Number) as [number, number];
   if (a === b) throw new Error("Invalid quiet hours");
-  return { zone, quiet: [a, b], social };
+  return { zone, quiet: [a, b], social, ...files };
 }
 
 function quiet(now: number, p: Policy) {
@@ -54,6 +58,7 @@ export function openStore(file: string, project: string, profile?: Profile, sett
           receipt TEXT, attempts INTEGER DEFAULT 0, retry INTEGER DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS notification_pending ON notifications(retry) WHERE sent IS NULL;
+        CREATE TABLE IF NOT EXISTS file_jobs (id TEXT PRIMARY KEY, count INTEGER, status TEXT);
       `);
       // Also protect upgrades of an existing conversation database.
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation'").get() &&
@@ -73,7 +78,7 @@ export function openStore(file: string, project: string, profile?: Profile, sett
 
 export type Kind = "reminder" | "task" | "social";
 
-function settings(db: DatabaseSync): Policy {
+export function settings(db: DatabaseSync): Policy {
   return JSON.parse(String(db.prepare("SELECT policy FROM profile WHERE id=1").get()!.policy));
 }
 
@@ -90,24 +95,26 @@ function socialAllowed(db: DatabaseSync, now: number, p: Policy, reservePending:
   return Number(counts.n) < 2 && (counts.last === null || now - Number(counts.last) >= 4 * 3600000);
 }
 
-export function enqueue(db: DatabaseSync, id: string, kind: Kind, content: string, now = Date.now()) {
-  db.exec("BEGIN IMMEDIATE");
-  try {
+export function enqueue(db: DatabaseSync, id: string, kind: Kind, content: string, now = Date.now(),
+                        attach?: (id: string, now: number) => void) {
+  return transaction(db, () => {
     const prior = db.prepare("SELECT sent,receipt FROM notifications WHERE id=?").get(id);
     if (prior) return { status: prior.sent === null ? "queued" : prior.receipt ? "delivered" : "suppressed",
       duplicate: true };
     const handoff = db.prepare("SELECT notify FROM handoffs WHERE id=?").get(id);
     if (handoff && (!handoff.notify || kind !== "task")) return { status: "suppressed" };
     if (kind === "social" && !socialAllowed(db, now, settings(db), true)) return { status: "suppressed" };
+    attach?.(id, now);
     db.prepare("INSERT INTO notifications(id,kind,content,created) VALUES (?,?,?,?)")
       .run(id, kind, content, now);
     return { status: "queued" };
-  } finally { db.exec("COMMIT"); }
+  });
 }
 
 // One bridge drains this database. Keep the nonce stable across lost receipts
 // and restarts. Discord enforces nonces only for a limited window.
-export async function deliver(db: DatabaseSync, discord: Discord, clock = Date.now, probe?: () => Promise<void>) {
+export async function deliver(db: DatabaseSync, discord: Discord, clock = Date.now, probe?: () => Promise<void>,
+                              attachments?: Attachments) {
   const profile = db.prepare("SELECT binding FROM profile WHERE id=1").get()!;
   const channel = JSON.parse(String(profile.binding))[2];
   const p = settings(db);
@@ -126,14 +133,33 @@ export async function deliver(db: DatabaseSync, discord: Discord, clock = Date.n
       continue;
     }
     const nonce = createHash("sha256").update(JSON.stringify([channel, id])).digest("hex").slice(0, 24);
+    const job = db.prepare("SELECT count FROM file_jobs WHERE id=?").get(id);
+    let files: Upload[] | undefined;
+    if (job) {
+      // Claim before I/O. Even if the process dies after Discord accepts a
+      // multipart request, never resend a private file on a missing receipt.
+      if (!db.prepare("UPDATE notifications SET sent=?,content=NULL WHERE id=? AND sent IS NULL").run(now, id).changes)
+        continue;
+      try {
+        if (!attachments || !p.attachments) throw new Error();
+        files = attachments.take(id, Number(job.count), now);
+      } catch {
+        db.prepare("UPDATE file_jobs SET status='unavailable' WHERE id=?").run(id);
+        failed = true;
+        continue;
+      }
+    }
     try {
-      const receipt = await discord.send(channel, { ...body(String(row.content)), nonce, enforce_nonce: true });
+      const receipt = await discord.send(channel, { ...body(String(row.content)), nonce, enforce_nonce: true }, files);
       if (!receipt.id) throw new Error("Missing receipt");
       db.prepare("UPDATE notifications SET sent=?,receipt=?,content=NULL WHERE id=?").run(clock(), receipt.id, id);
     } catch {
       failed = true;
+      if (job) continue;
       const retry = clock() + Math.min(300000, 5000 * 2 ** Number(row.attempts));
       db.prepare("UPDATE notifications SET attempts=attempts+1,retry=? WHERE id=?").run(retry, id);
+    } finally {
+      if (job) attachments?.discard(id);
     }
   }
   if (probe && defer(clock()) && db.prepare(`SELECT 1 FROM notifications

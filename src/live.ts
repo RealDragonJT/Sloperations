@@ -14,6 +14,8 @@ import { Fleet } from "./fleet.js";
 import { deliver, openStore, policy } from "./continuity.js";
 import { reconcile } from "./handoffs.js";
 import { activityProbe, noteDM } from "./activity.js";
+import { Attachments } from "./attachments.js";
+import { sendPrivate } from "./private-send.js";
 
 const log = (message: string) => console.log(message);
 
@@ -69,12 +71,10 @@ async function start() {
   const project = setting("T3_PROJECT");
   const store = process.env.COORDINATOR_TOOLS === "true"
     ? openStore(file, project, { ...owner, project, bot: botId }, policy(process.env)) : undefined;
+  const attachments = store && process.env.COORDINATOR_ATTACHMENTS === "true"
+    ? new Attachments(store, file) : undefined;
   const discord: Discord = {
-    async send(channel, payload) {
-      if (channel !== dm.id) throw new Error("Unexpected destination");
-      return await client.rest.post(Routes.channelMessages(dm.id), { body: payload }) as
-        { id: string; content: string };
-    },
+    send: sendPrivate(client.rest, dm.id),
     async edit(channel, id, payload) {
       if (channel !== dm.id) throw new Error("Unexpected destination");
       await client.rest.patch(Routes.channelMessage(dm.id, id), { body: payload });
@@ -82,6 +82,7 @@ async function start() {
   };
   let initialized = false;
   const coordinator = new Coordinator(file, {
+    attachments,
     compact: !!store,
     eventsReady: () => initialized,
     ...owner, project, provider: setting("T3_PROVIDER"), model: setting("T3_MODEL"),
@@ -107,9 +108,14 @@ async function start() {
         if (!stopping) recoveryTimer = setTimeout(() => recover(apis), 30000);
       });
   }
+  let nextCleanup = 0;
   function drain() {
     if (!store || stopping) return;
-    delivery = deliver(store, discord, Date.now, probe)
+    if (attachments && Date.now() >= nextCleanup) {
+      nextCleanup = Date.now() + 300000;
+      try { attachments.clean(); } catch { log("Private attachment cleanup failed"); }
+    }
+    delivery = deliver(store, discord, Date.now, probe, attachments)
       .catch(() => log("Coordinator DM delivery pending"))
       .finally(() => {
         if (!stopping) deliveryTimer = setTimeout(drain, 5000);
@@ -208,6 +214,9 @@ async function start() {
       try { noteDM(store, owner, event); }
       catch { log("Could not record DM activity"); }
     }
+    if (event.type === 19 && event.attachments?.length) {
+      return send("Send files as a new DM, separately from question replies.");
+    }
     if (event.type === 19) {
       const outcome = await bridge.reply(event);
       if (outcome === "invalid") await send("That choice isn't available. Reply to the original question.");
@@ -216,7 +225,7 @@ async function start() {
       return;
     }
     if (event.type !== 0 || event.message_reference) return;
-    if (event.content.trim() === "!status") {
+    if (!event.attachments?.length && event.content.trim() === "!status") {
       return send("Discord connected · " + machine + (synced ? " · T3 connected" : " · T3 sync pending"));
     }
     await coordinator.receive(event, send);

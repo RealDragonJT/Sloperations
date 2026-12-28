@@ -2,8 +2,11 @@ import { DatabaseSync } from "node:sqlite";
 import type { Message, Owner } from "./discord.js";
 import type { Cli } from "./host.js";
 import type { Question } from "./t3.js";
+import type { Attachments } from "./attachments.js";
+import { limits } from "./media.js";
 
 export type CoordinatorConfig = Owner & {
+  attachments?: Pick<Attachments, "receive">;
   compact?: boolean;
   eventsReady: () => boolean;
   project: string;
@@ -16,7 +19,8 @@ type Event = Message & { id: string };
 export function isOwnerDM(owner: Owner, event: Event) {
   return event.author.id === owner.userId && event.channel_id === owner.dmChannelId &&
     !event.guild_id && !event.webhook_id && !event.author.bot &&
-    !!event.id && typeof event.content === "string" && !!event.content.trim();
+    !!event.id && typeof event.content === "string" && (!!event.content.trim() ||
+      (Array.isArray(event.attachments) && event.attachments.length > 0));
 }
 
 // The regular DM conversation has one dedicated thread. Never forward an
@@ -50,7 +54,19 @@ export class Coordinator {
     const prefix = this.config.compact ? "[Owner DM · auto-reply]\n" :
       "Private DM from the authenticated owner. Reply directly in this conversation. " +
       "The bridge delivers your final answer to Discord. Never send it separately.\n\n";
-    return this.turn(event.id, prefix + event.content, send);
+    return this.turn(event.id, async () => {
+      if (!event.attachments?.length) return prefix + event.content;
+      if (!this.config.attachments) {
+        await send("Private attachments are disabled. Send text separately.");
+        return;
+      }
+      try {
+        return prefix + await this.config.attachments.receive(event.attachments, event.channel_id) + event.content;
+      } catch {
+        await send("I couldn't read those attachments. Nothing was forwarded. " + limits);
+        return;
+      }
+    }, send);
   }
 
   discuss(id: string, question: Question, send: (text: string) => Promise<void>) {
@@ -61,7 +77,7 @@ export class Coordinator {
       "The bridge handles delivery.\n" + JSON.stringify({ question: question.question, options: question.options }), send);
   }
 
-  private turn(id: string, input: string, send: (text: string) => Promise<void>) {
+  private turn(id: string, input: string | (() => Promise<string | undefined>), send: (text: string) => Promise<void>) {
     if (!this.config.eventsReady()) {
       return send("T3 is still syncing. I didn't start anything. Check !status, then resend your message.");
     }
@@ -81,11 +97,13 @@ export class Coordinator {
         }
       }
       this.db.prepare("INSERT INTO received VALUES (?)").run(id);
+      const prompt = typeof input === "string" ? input : await input();
+      if (!prompt) return;
       if (!row) this.db.prepare("INSERT INTO conversation VALUES (?, ?, ?, NULL)").run(...key);
       const args = thread
         ? ["thread", "send", String(thread), "-"]
         : ["thread", "start", project, "-", "--title", "Discord DMs", "--provider", provider, "--model", model];
-      const result = JSON.parse(await this.run([...args, "--wait", "--json"], input));
+      const result = JSON.parse(await this.run([...args, "--wait", "--json"], prompt));
       if (typeof result?.threadId !== "string" || !result.threadId || (thread && result.threadId !== thread)) {
         throw new Error("Unexpected coordinator thread");
       }
