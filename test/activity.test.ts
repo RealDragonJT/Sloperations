@@ -92,6 +92,8 @@ test("only native local owner input with matching origin and original timestamps
     await assert.rejects(inspect({}, { thread: { ...page.thread, ...patch } }));
   }
   assert.equal(await inspect({ creationSource: "mobile", visibility: "local" }), start);
+  assert.equal(await inspect({ sourceThreadId: "chat", visibility: "local" }), start);
+  assert.equal(await inspect({ sourceThreadId: "chat", senderThreadId: "other", visibility: "local" }), undefined);
   assert.equal(await inspect({}, { recentRuns: [{ runId: "run", requestedAt: new Date(start - 700000).toISOString() }] }),
     start - 700000);
   await assert.rejects(new T3(async () => page, "remote").ownerActivity("chat", profile.project, start));

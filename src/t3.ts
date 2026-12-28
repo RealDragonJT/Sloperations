@@ -117,7 +117,7 @@ export class T3 {
     for (const item of data.items) {
       if (!record(item) || item.type !== "user_message" || item.createdBy !== "user" ||
           (item.creationSource !== "web" && item.creationSource !== "mobile") ||
-          item.senderThreadId != null || item.sourceThreadId != null ||
+          item.senderThreadId != null || (item.sourceThreadId != null && item.sourceThreadId !== threadId) ||
           (item.visibility != null && item.visibility !== "local") ||
           !nonempty(item.runId) || !nonempty(item.updatedAt)) continue;
       const run = data.recentRuns.find(r => record(r) && r.runId === item.runId);
