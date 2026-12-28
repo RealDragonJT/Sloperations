@@ -136,7 +136,11 @@ To opt in, enable private DM attachments and set `COORDINATOR_VIDEO=true`. Resta
 
 One of the four files can be a video up to 50 MiB and 180 seconds. Use MP4, M4V, MOV or WebM. The decoder checks for a real video stream, known duration and at most 4096 pixels on either axis and 4096 × 2160 pixels in total. It accepts H.264, HEVC, VP8, VP9, AV1 and MPEG-4 Part 2 subject to local codec availability and resource limits. Try a standard 1080p H.264 MP4 if decoding fails. Video delivery to Discord and audio-only uploads are disabled.
 
-The original clip stays in the private media database with a one-hour token. It counts toward the 128 MiB limit. Each decoder process gets a read-only input copy in an isolated namespace, no network, a 1 GiB address-space limit, 10 CPU seconds, 12 seconds wall time and bounded output. The coordinator's model receives requested samples and the owner's message. T3 and provider history may retain those results. Never pass private media to external upload or transcription services.
+The private media database keeps the original clip for one hour under the 128 MiB limit. Each decoder process gets a read-only input copy in an isolated namespace, no network, a 1 GiB address-space limit, 10 CPU seconds, 12 seconds wall time and bounded output. By default the coordinator's model receives requested samples and the owner's message. T3 and provider history may retain those results.
+
+With owner consent, set `COORDINATOR_NATIVE_VIDEO=true` alongside the video settings and refresh both processes. **This permits uploading the original clip to OpenAI Video Understanding.** For authorized MP4 and WebM requests, use `open_video` with the token, pass its temporary path to `get_metadata` once and reuse the returned reference with `video_view`. Never include the path, token or reference in replies. Honor requests for local-only processing. Use the local tool below for other containers, separate subtitle tracks and fallback. These settings do not enable server listeners or grant anyone additional access.
+
+Exclude `STATE_DIRECTORY/native-video/` from backups. Opening a source creates one owner-only copy per token. Allow up to another 128 MiB of temporary space. The running bridge sweeps copies every five minutes once they reach five minutes of age or the token expires. Stop new uploads and clear these temporary copies before disabling attachment cleanup. Provider retention is independent of local expiry.
 
 Use `inspect_video` with the temporary token and select a `view`.
 

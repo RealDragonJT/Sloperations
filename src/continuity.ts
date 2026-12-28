@@ -7,15 +7,18 @@ import type { Upload } from "./media.js";
 import { transaction } from "./handoffs.js";
 
 export type Profile = Owner & { project: string; bot: string };
-export type Policy = { zone: string; quiet?: [number, number]; social: boolean; attachments?: boolean; video?: boolean };
+export type Policy = {
+  zone: string; quiet?: [number, number]; social: boolean; attachments?: boolean; video?: boolean; nativeVideo?: boolean;
+};
 
 export function policy(env: NodeJS.ProcessEnv): Policy {
   const zone = env.COORDINATOR_TIMEZONE || "UTC";
   new Intl.DateTimeFormat("en", { timeZone: zone });
   const hours = env.COORDINATOR_QUIET_HOURS;
   const social = env.COORDINATOR_SOCIAL === "true";
+  const video = env.COORDINATOR_VIDEO === "true";
   const files = env.COORDINATOR_ATTACHMENTS === "true"
-    ? { attachments: true, video: env.COORDINATOR_VIDEO === "true" } : {};
+    ? { attachments: true, video, nativeVideo: video && env.COORDINATOR_NATIVE_VIDEO === "true" } : {};
   if (!hours) return { zone, social, ...files };
   if (!/^([01]?\d|2[0-3])-([01]?\d|2[0-3])$/.test(hours)) throw new Error("Invalid quiet hours");
   const [a, b] = hours.split("-").map(Number) as [number, number];

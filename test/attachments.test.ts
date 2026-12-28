@@ -2,7 +2,7 @@ import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { REST } from "discord.js";
@@ -25,10 +25,10 @@ const meta = (filename: string, size: number, id = "221133445566778899") => ({
   id, filename, size, url: "https://cdn.discordapp.com/attachments/" + channel + "/" + id + "/file?ex=private",
 });
 
-function setup(t: TestContext, video = false) {
+function setup(t: TestContext, video = false, nativeVideo = false) {
   const folder = mkdtempSync(join(tmpdir(), "private-dm-"));
   const path = join(folder, "state.sqlite");
-  const db = openStore(path, profile.project, profile, { ...config, video });
+  const db = openStore(path, profile.project, profile, { ...config, video, nativeVideo });
   const files = new Attachments(db, path, video);
   const client = new Client({ name: "test", version: "1" });
   t.after(async () => {
@@ -268,10 +268,44 @@ test("video is opt-in, audio-only files stay unsupported and rejected files do n
   await assert.rejects(files.prepare(["clip.mp4"], ""));
 });
 
+test("native access requires explicit opt-in, an inbound clip and a live token even for a stale tool session", async t => {
+  const { files, connect, client, db, path, call } = setup(t, true, true);
+  await connect();
+  const token = "ebaa0371-2d0a-4e23-b8ac-e20bf62416f7";
+  const data = Buffer.from("synthetic transport fixture");
+  const insert = db.prepare("INSERT INTO media.files VALUES (?, ?, NULL, ?, ?, ?)");
+  const expires = Date.now() + 3600000;
+  const set = (type: string, job: string | null, end = expires) => {
+    db.exec("DELETE FROM media.files");
+    insert.run(token, job, type, data, end);
+  };
+  for (const type of ["image/jpeg", "text/plain", "video/quicktime"]) {
+    set(type, null);
+    assert.throws(() => files.openVideo(token));
+  }
+  set("video/webm", "outgoing");
+  assert.throws(() => files.openVideo(token));
+  set("video/webm", null, Date.now() - 1);
+  assert.throws(() => files.openVideo(token));
+  set("video/webm", null);
+  assert.throws(() => files.openVideo("../" + token));
+  const { path: source } = await call("open_video", { token });
+  assert.equal(source, join(path, "..", "native-video", token + ".webm"));
+  assert.deepEqual(readFileSync(source), data);
+  assert.equal(files.openVideo(token).path, source);
+  files.clean(Date.now() + 301000);
+  assert.equal(existsSync(source), false);
+  files.openVideo(token);
+  db.prepare("UPDATE profile SET policy=?").run(JSON.stringify({ ...config, video: true }));
+  assert.ok((await client.callTool({ name: "open_video", arguments: { token } })).isError);
+  files.clean();
+  assert.equal(existsSync(source), false);
+});
+
 // Explicit host test because the decoder must never run without isolation.
 test("sandboxed 102-second video over real stdio: timed images, captions, audio, expiry and malformed input",
   { skip: process.env.TEST_ISOLATED_VIDEO !== "1" }, async t => {
-    const { files, connect, call, client, db, path } = setup(t, true);
+    const { files, connect, call, client, db, path } = setup(t, true, true);
     await connect();
     const srt = path + ".srt";
     writeFileSync(srt, "1\n00:00:42,000 --> 00:00:47,000\nSynthetic cue\n\n");
@@ -290,6 +324,10 @@ test("sandboxed 102-second video over real stdio: timed images, captions, audio,
     assert.ok(Math.abs(item.video.seconds - 102) < 1);
     assert.equal(item.video.audio, true);
     assert.ok(intake.prompt.length < 800);
+    assert.match(intake.prompt, /Prefer open_video/);
+    assert.doesNotMatch(intake.prompt, /native-video|fixture\.mp4|cdn\.discordapp/);
+    const source = await call("open_video", { token: item.token });
+    assert.deepEqual(readFileSync(source.path), clip);
     assert.throws(() => files.read(item.token, 0));
     const inspect = (view: string, seconds = 0) => call("inspect_video", { token: item.token, view, seconds });
     const sheet = await sharp(await inspect("overview")).metadata();
@@ -322,6 +360,7 @@ test("sandboxed 102-second video over real stdio: timed images, captions, audio,
     await assert.rejects(files.inspect(webm.token, "subtitles", 0, 0));
     assert.equal((await files.inspect(webm.token, "frame", 3, 0))[0]?.type, "image");
     files.clean(Date.now() + 3600001);
+    assert.equal(existsSync(source.path), false);
     await assert.rejects(files.inspect(item.token, "frame", 0, 0));
     assert.equal(db.prepare("SELECT count(*) AS n FROM media.files").get()?.n, 1);
   });
