@@ -57,6 +57,11 @@ export function openStore(file: string, project: string, profile?: Profile, sett
           UNIQUE(environmentId,threadId,runId)
         );
         CREATE INDEX IF NOT EXISTS handoffs_pending ON handoffs(checked) WHERE outcome IS NULL;
+        CREATE TABLE IF NOT EXISTS deferred_runs (
+          id TEXT NOT NULL, environmentId TEXT NOT NULL, threadId TEXT NOT NULL, runId TEXT NOT NULL,
+          UNIQUE(environmentId,threadId,runId)
+        );
+        CREATE INDEX IF NOT EXISTS deferred_assignment ON deferred_runs(id);
         CREATE TABLE IF NOT EXISTS notifications (
           id TEXT PRIMARY KEY, kind TEXT, content TEXT, created INTEGER, sent INTEGER,
           receipt TEXT, attempts INTEGER DEFAULT 0, retry INTEGER DEFAULT 0
@@ -100,13 +105,25 @@ function socialAllowed(db: DatabaseSync, now: number, p: Policy, reservePending:
 }
 
 export function enqueue(db: DatabaseSync, id: string, kind: Kind, content: string, now = Date.now(),
-                        attach?: (id: string, now: number) => void) {
+                        attach?: (id: string, now: number) => void,
+                        final?: { runId: string; outcome: "completed" | "failed" | "cancelled" }) {
   return transaction(db, () => {
     const prior = db.prepare("SELECT sent,receipt FROM notifications WHERE id=?").get(id);
     if (prior) return { status: prior.sent === null ? "queued" : prior.receipt ? "delivered" : "suppressed",
       duplicate: true };
-    const handoff = db.prepare("SELECT notify FROM handoffs WHERE id=?").get(id);
+    const handoff = db.prepare("SELECT notify,runId,outcome FROM handoffs WHERE id=?").get(id);
     if (handoff && (!handoff.notify || kind !== "task")) return { status: "suppressed" };
+    const deferred = db.prepare("SELECT 1 FROM deferred_runs WHERE id=?").get(id);
+    if (!handoff && db.prepare(`SELECT 1 FROM deferred_runs WHERE runId=?
+      UNION ALL SELECT 1 FROM handoffs WHERE runId=? AND notify=0`).get(id, id))
+      return { status: "suppressed", reason: "Use the original assignment ID" };
+    if (final || deferred) {
+      if (!deferred || !handoff || handoff.outcome !== null || !final || final.runId !== handoff.runId || attach)
+        return { status: "suppressed", reason: "Check tracked_tasks and provide the current verified final" };
+      // Closing the logical assignment and reserving its one report must commit together.
+      db.prepare("UPDATE handoffs SET outcome=? WHERE id=?").run(final.outcome, id);
+      db.prepare("UPDATE assignments SET state=?,updated=? WHERE id=?").run(final.outcome, now, id);
+    }
     if (kind === "social" && !socialAllowed(db, now, settings(db), true)) return { status: "suppressed" };
     attach?.(id, now);
     db.prepare("INSERT INTO notifications(id,kind,content,created) VALUES (?,?,?,?)")

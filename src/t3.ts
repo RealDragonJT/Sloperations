@@ -94,11 +94,16 @@ export class T3 {
     if (t.link != null && (!nonempty(t.link) || (t.link !== expected && !t.link.endsWith("](" + expected + ")")))) {
       throw new Error("Unexpected thread link");
     }
-    if (t.movedTo || t.pendingRequestCount !== 0 || t.blockedOnThreadWait ||
+    if (t.movedTo || t.pendingRequestCount !== 0 || t.blockedOnThreadWait || t.activeRunId != null ||
+        (t.pullRequests != null && (!Array.isArray(t.pullRequests) ||
+          t.pullRequests.some(pr => !record(pr) || pr.watching || pr.watchStartedAt != null))) ||
         (t.pendingBackgroundTasks != null && (!Array.isArray(t.pendingBackgroundTasks) ||
           t.pendingBackgroundTasks.length))) return;
+    const busy = (status: unknown) => typeof status === "string" &&
+      ["preparing", "queued", "starting", "running", "waiting"].includes(status);
+    if (busy(t.status) || data.recentRuns.some(r => !record(r) || busy(r.status))) return;
     const found = data.recentRuns.filter(record).filter(r => r.runId === runId);
-    if (found.length !== 1 || t.activeRunId === runId) return;
+    if (found.length !== 1) return;
     const { status, completedAt } = found[0]!;
     if (!nonempty(completedAt) || !Number.isFinite(Date.parse(completedAt))) return;
     if (status === "completed" || status === "failed" || status === "cancelled" ||

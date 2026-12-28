@@ -3,7 +3,7 @@ import type { T3 } from "./t3.js";
 
 type Assignment = {
   id: string; target: string; summary: string; state: string;
-  runId?: string; notify?: boolean;
+  runId?: string; notify?: boolean; deferRecovery?: boolean; previousRunId?: string;
 };
 type Binding = { id: string; environmentId: string; threadId: string; runId: string };
 
@@ -33,15 +33,34 @@ export function transaction<T>(db: DatabaseSync, work: () => T): T {
 export function recordTask(db: DatabaseSync, task: Assignment) {
   return transaction(db, () => {
     const bound = binding(task);
-    const prior = db.prepare("SELECT * FROM handoffs WHERE id=?").get(task.id);
-    if (prior && ((task.runId && prior.runId !== task.runId) ||
-        (task.notify !== undefined && prior.notify !== Number(task.notify)))) return { saved: false };
-    const register = !prior && bound && (!!task.runId || ["queued", "active", "blocked"].includes(task.state));
-    if (!prior && !register && (task.runId || task.notify !== undefined)) return { saved: false };
-    if (register && bound) {
+    const prior = db.prepare(`SELECT *, EXISTS(SELECT 1 FROM deferred_runs WHERE id=handoffs.id) AS deferred
+      FROM handoffs WHERE id=?`).get(task.id);
+    const open = ["queued", "active", "blocked"].includes(task.state);
+    const register = !prior && bound && (!!task.runId || open);
+    if (!prior && !register && (task.runId || task.notify !== undefined || task.deferRecovery !== undefined ||
+        task.previousRunId)) return { saved: false };
+    if (prior && task.notify !== undefined && prior.notify !== Number(task.notify)) return { saved: false };
+    const deferred = prior?.deferred === 1;
+    const defer = task.deferRecovery && !deferred;
+    if (deferred && task.deferRecovery === false) return { saved: false };
+    if ((defer || deferred) && (!open || task.notify === false || prior?.notify === 0 || prior?.outcome != null))
+      return { saved: false };
+    // Only a known continuation can advance an open assignment. Retain all
+    // previous bindings so they cannot be enrolled again under new IDs.
+    const advance = prior && task.runId !== undefined && task.runId !== prior.runId;
+    if (task.previousRunId && (!deferred || !task.runId)) return { saved: false };
+    if (advance && (!deferred || !bound || task.previousRunId !== prior.runId ||
+        bound.environmentId !== prior.environmentId || bound.threadId !== prior.threadId ||
+        BigInt(bound.runId.split(":").at(-1)!) <= BigInt(String(prior.runId).split(":").at(-1)!)))
+      return { saved: false };
+    if ((register || advance || defer) && db.prepare("SELECT 1 FROM notifications WHERE id=?").get(task.id))
+      return { saved: false };
+    if ((register || advance) && bound) {
       const collision = db.prepare(`SELECT 1 FROM handoffs WHERE environmentId=? AND threadId=? AND runId=?
-        UNION ALL SELECT 1 FROM notifications WHERE id=?`)
-        .get(bound.environmentId, bound.threadId, bound.runId, task.id);
+        UNION ALL SELECT 1 FROM deferred_runs WHERE environmentId=? AND threadId=? AND runId=?
+        UNION ALL SELECT 1 FROM deferred_runs WHERE runId=? AND id<>?`)
+        .get(bound.environmentId, bound.threadId, bound.runId, bound.environmentId, bound.threadId, bound.runId,
+          task.id, task.id);
       if (collision) return { saved: false };
     }
     const changed = db.prepare(`INSERT INTO assignments(id,target,summary,state,updated) VALUES (?,?,?,?,?)
@@ -55,6 +74,9 @@ export function recordTask(db: DatabaseSync, task: Assignment) {
       db.prepare("INSERT INTO handoffs(id,environmentId,threadId,runId,notify) VALUES(?,?,?,?,?)")
         .run(task.id, bound.environmentId, bound.threadId, bound.runId, Number(task.notify !== false));
     }
+    if (advance) db.prepare("UPDATE handoffs SET runId=? WHERE id=?").run(task.runId!, task.id);
+    if (defer || advance) db.prepare(`INSERT INTO deferred_runs(id,environmentId,threadId,runId)
+      SELECT id,environmentId,threadId,runId FROM handoffs WHERE id=?`).run(task.id);
     return { saved: true, tracked: !!(prior || register) };
   });
 }
@@ -67,7 +89,8 @@ const labels = {
 function settle(db: DatabaseSync, row: Binding, status: keyof typeof labels, now: number) {
   transaction(db, () => {
     const current = db.prepare(`UPDATE handoffs SET outcome=? WHERE id=? AND outcome IS NULL
-      AND environmentId=? AND threadId=? AND runId=? RETURNING notify`)
+      AND environmentId=? AND threadId=? AND runId=?
+      AND NOT EXISTS (SELECT 1 FROM deferred_runs WHERE id=handoffs.id) RETURNING notify`)
       .get(status, row.id, row.environmentId, row.threadId, row.runId);
     if (!current) return;
     const state = status === "interrupted" || status === "rolled_back" ? "cancelled" : status;
@@ -86,7 +109,8 @@ function settle(db: DatabaseSync, row: Binding, status: keyof typeof labels, now
 export async function reconcile(db: DatabaseSync, sources: ReadonlyMap<string, Pick<T3, "runOutcome">>,
                                 clock = Date.now) {
   const rows = db.prepare(`SELECT id,environmentId,threadId,runId FROM handoffs
-    WHERE outcome IS NULL ORDER BY checked,rowid LIMIT 8`).all() as Binding[];
+    WHERE outcome IS NULL AND NOT EXISTS (SELECT 1 FROM deferred_runs WHERE id=handoffs.id)
+    ORDER BY checked,rowid LIMIT 8`).all() as Binding[];
   const results = await Promise.allSettled(rows.map(async row => {
     db.prepare("UPDATE handoffs SET checked=? WHERE id=?").run(clock(), row.id);
     const api = sources.get(row.environmentId);

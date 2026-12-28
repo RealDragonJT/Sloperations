@@ -87,6 +87,19 @@ test("real stdio tools persist corrections, journal, assignments and wake receip
   assert.equal(closed.outcome, "completed");
   assert.equal((await call("notify_owner", { id: handoff.id, kind: "task", content: "Done" })).duplicate, true);
   assert.equal((await again("delivery_status", { id: handoff.id })).status, "queued");
+  const rollout = { ...handoff, id: "rollout", runId: "run:thread:worker:ordinal:10", deferRecovery: true };
+  assert.equal((await call("task_record", rollout)).tracked, true);
+  const runId = "run:thread:worker:ordinal:12";
+  assert.equal((await again("task_record", { ...rollout, previousRunId: rollout.runId, runId })).saved, true);
+  const [tracked] = await call("tracked_tasks", { id: rollout.id });
+  assert.equal(tracked.deferRecovery, 1);
+  assert.equal(tracked.runId, runId);
+  const report = { id: rollout.id, kind: "task", content: "Verified release" };
+  assert.equal((await call("notify_owner", report)).status, "suppressed");
+  const final = { runId, outcome: "completed" };
+  assert.equal((await again("notify_owner", { ...report, final })).status, "queued");
+  assert.equal((await call("notify_owner", { ...report, final })).duplicate, true);
+  assert.deepEqual(await again("tracked_tasks", {}), []);
 });
 
 test("unknown profiles, existing conversation mismatch and cross-project access fail closed", t => {
