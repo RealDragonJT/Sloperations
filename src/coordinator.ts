@@ -3,10 +3,11 @@ import type { Message, Owner } from "./discord.js";
 import type { Cli } from "./host.js";
 import type { Question } from "./t3.js";
 import type { Attachments } from "./attachments.js";
-import { limits } from "./media.js";
+import { IntakeError, issue, type Intake } from "./intake.js";
 
 export type CoordinatorConfig = Owner & {
   attachments?: Pick<Attachments, "receive">;
+  report?: (reason: string) => void;
   compact?: boolean;
   eventsReady: () => boolean;
   project: string;
@@ -56,16 +57,24 @@ export class Coordinator {
       "The bridge delivers your final answer to Discord. Never send it separately.\n\n";
     return this.turn(event.id, async () => {
       if (!event.attachments?.length) return prefix + event.content;
-      if (!this.config.attachments) {
-        await send("Private attachments are disabled. Send text separately.");
-        return;
-      }
+      let intake: Intake;
       try {
-        return prefix + await this.config.attachments.receive(event.attachments, event.channel_id) + event.content;
-      } catch {
-        await send("I couldn't read those attachments. Nothing was forwarded. " + limits);
-        return;
+        intake = this.config.attachments
+          ? await this.config.attachments.receive(event.attachments, event.channel_id)
+          : { prompt: "", issues: [issue(1, new IntakeError("disabled"))] };
+      } catch { intake = { prompt: "", issues: [issue(1, null)] }; }
+      const { prompt, issues } = intake;
+      const warning = issues.map(e => "File " + e.index + ": " + e.message).join("\n");
+      for (const e of issues) {
+        this.config.report?.("Private attachment rejected " + JSON.stringify({
+          index: e.index, count: event.attachments.length, reason: e.reason, status: e.status,
+        }));
       }
+      if (warning) await send(warning).catch(() => this.config.report?.("Private attachment warning failed"));
+      if (!prompt && !event.content.trim()) return;
+      const context = warning ? "Skipped files. Never infer missing contents or act on incomplete instructions.\n" +
+        warning + "\n" : "";
+      return prefix + context + prompt + event.content;
     }, send);
   }
 

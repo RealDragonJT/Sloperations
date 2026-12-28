@@ -8,6 +8,7 @@ process.umask(0o077);
 const [, , file, project] = process.argv;
 if (!file || !project || !existsSync(file)) throw new Error("Initialize coordinator tools in the bridge first");
 const db = openStore(file, project);
-const server = companion(db, settings(db).attachments ? new Attachments(db, file) : undefined);
+const config = settings(db);
+const server = companion(db, config.attachments ? new Attachments(db, file, config.video) : undefined);
 server.server.onclose = () => db.close();
 await server.connect(new StdioServerTransport());

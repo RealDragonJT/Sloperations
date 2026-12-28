@@ -2,7 +2,7 @@ import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { linkSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { REST } from "discord.js";
@@ -13,6 +13,7 @@ import { deliver, openStore, policy } from "../src/continuity.js";
 import { Coordinator } from "../src/coordinator.js";
 import { sendPrivate } from "../src/private-send.js";
 import { noteDM } from "../src/activity.js";
+import { execFileSync } from "node:child_process";
 
 const channel = "112233445566778899";
 const profile = { project: "test", bot: "bot", userId: "owner", dmChannelId: channel };
@@ -24,11 +25,11 @@ const meta = (filename: string, size: number, id = "221133445566778899") => ({
   id, filename, size, url: "https://cdn.discordapp.com/attachments/" + channel + "/" + id + "/file?ex=private",
 });
 
-function setup(t: TestContext) {
+function setup(t: TestContext, video = false) {
   const folder = mkdtempSync(join(tmpdir(), "private-dm-"));
   const path = join(folder, "state.sqlite");
-  const db = openStore(path, profile.project, profile, config);
-  const files = new Attachments(db, path);
+  const db = openStore(path, profile.project, profile, { ...config, video });
+  const files = new Attachments(db, path, video);
   const client = new Client({ name: "test", version: "1" });
   t.after(async () => {
     await client.close();
@@ -93,8 +94,10 @@ test("image-only, captioned and mixed DMs pass scoped tokens once and expose rea
     files.clean(Date.now() + 86400001);
     assert.ok((await client.callTool({ name: "read_attachment", arguments: { token: tokens[0] } })).isError);
     await coordinator.receive({ ...dm, id: "3", content: "do this", attachments: [a, { ...b, url: "http://localhost" }] }, send);
-    assert.equal(inputs.length, 2);
-    assert.match(replies.at(-1)!, /Nothing was forwarded/);
+    assert.equal(inputs.length, 3);
+    assert.match(inputs[2]!, /"index":1/);
+    assert.ok(inputs[2]!.endsWith("do this"));
+    assert.match(replies.at(-2)!, /File 2: Discord provided/);
   } finally { await coordinator.close(); }
 });
 
@@ -205,3 +208,120 @@ test("refuse paths, links, sensitive files, spoofed formats and captions. Never 
   assert.equal(count, 1);
   assert.equal((await call("delivery_status", { id: "missing" })).status, "unavailable");
 });
+
+test("caption survives an unreadable file, safe reason is logged once and empty fallback stays out of T3", async t => {
+  const { files, path } = setup(t);
+  const reports: string[] = [], inputs: string[] = [], replies: string[] = [];
+  const send = async (s: string) => { replies.push(s); };
+  const coordinator = new Coordinator(path, { ...profile, eventsReady: () => true, provider: "p", model: "m",
+    report: s => reports.push(s),
+    attachments: { receive: (items, bound) => files.receive(items, bound, async () =>
+      new Response("confidential error", { status: 403 })) } }, async (args, input) => {
+      if (args[1] === "show") return JSON.stringify({ thread: { threadId: "chat", pendingRequestCount: 0 } });
+      inputs.push(input!);
+      return JSON.stringify({ threadId: "chat", status: "completed", reply: "ok" });
+    });
+  try {
+    const event = { ...message, content: "owner context", attachments: [meta("confidential.png", 12)] };
+    await coordinator.receive(event, send);
+    await coordinator.receive(event, send);
+    assert.equal(inputs.length, 1);
+    assert.ok(inputs[0]!.endsWith("owner context"));
+    assert.match(replies[0]!, /File 1: The download failed/);
+    assert.equal(reports.length, 1);
+    assert.match(reports[0]!, /"reason":"download","status":403/);
+    assert.doesNotMatch([...inputs, ...replies, ...reports].join(""), /confidential|cdn\.|ex=private/);
+    await coordinator.receive({ ...event, id: "2", content: "" }, send);
+    assert.equal(inputs.length, 1);
+    assert.equal(reports.length, 2);
+  } finally { await coordinator.close(); }
+});
+
+test("image MIME aliases, missing extensions and decoded lengths retain strict format and byte checks", async () => {
+  const jpeg = await sharp(await image()).jpeg().toBuffer();
+  const file = { ...meta("Screenshot", jpeg.length), content_type: "image/jpg" };
+  const serve = async () => new Response(jpeg, { headers: { "Content-Type": "image/jpeg",
+    "Content-Encoding": "gzip", "Content-Length": "10" } });
+  assert.equal((await download(file, channel, serve)).type, "image/jpeg");
+  assert.equal((await download({ ...file, filename: "image.jpg" }, channel, serve)).type, "image/jpeg");
+  await assert.rejects(download({ ...file, size: 1 }, channel, serve), { reason: "length" });
+  await assert.rejects(download({ ...file, filename: "spoof.png" }, channel, serve), { reason: "mismatch" });
+  await assert.rejects(download({ ...file, content_type: "image/png" }, channel, async () => new Response(jpeg)),
+    { reason: "image" });
+});
+
+test("video is opt-in, audio-only files stay unsupported and rejected files do not poison the batch", async t => {
+  const { files, connect, client } = setup(t);
+  await connect();
+  assert.ok(!(await client.listTools()).tools.some(tool => tool.name === "inspect_video"));
+  const png = await image();
+  const video = meta("clip.mp4", 40);
+  const shot = meta("screenshot.png", png.length);
+  let gets = 0;
+  const intake = await files.receive([video, meta("sound.wav", 100), shot, shot, shot], channel,
+    async () => { gets++; return new Response(png); });
+  assert.equal(gets, 2);
+  assert.match(intake.prompt, /"index":3/);
+  assert.deepEqual(intake.issues.map(i => i.reason), ["videoDisabled", "unsupported", "count"]);
+  await assert.rejects(download({ ...video, size: 50 * MiB + 1 }, channel, async () => assert.fail(), true),
+    { reason: "videoLimit" });
+  await assert.rejects(files.prepare(["clip.mp4"], ""));
+});
+
+// Explicit host test because the decoder must never run without isolation.
+test("sandboxed 102-second video over real stdio: timed images, captions, audio, expiry and malformed input",
+  { skip: process.env.TEST_ISOLATED_VIDEO !== "1" }, async t => {
+    const { files, connect, call, client, db, path } = setup(t, true);
+    await connect();
+    const srt = path + ".srt";
+    writeFileSync(srt, "1\n00:00:42,000 --> 00:00:47,000\nSynthetic cue\n\n");
+    execFileSync("/usr/bin/ffmpeg", ["-v", "error", "-nostdin", "-f", "lavfi", "-i",
+      "color=red:s=480x240:r=2:d=102", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-i", srt,
+      "-vf", "drawbox=c=lime:t=fill:enable='gte(t,34)',drawbox=c=blue:t=fill:enable='gte(t,68)'",
+      "-c:v", "libx264", "-threads", "1", "-g", "6", "-c:s", "mov_text", "-c:a", "aac",
+      "-movflags", "+faststart", path + ".mp4"]);
+    const clip = readFileSync(path + ".mp4");
+    const png = await image();
+    const file = meta("clip.mp4", clip.length, "543210987654321098");
+    const intake = await files.receive([file, file, meta("shot.png", png.length)], channel,
+      async url => new Response(String(url) === file.url ? new Uint8Array(clip) : png));
+    assert.deepEqual(intake.issues.map(i => i.reason), ["videoLimit"]);
+    const [item] = JSON.parse(intake.prompt.split("\n")[1]!);
+    assert.ok(Math.abs(item.video.seconds - 102) < 1);
+    assert.equal(item.video.audio, true);
+    assert.ok(intake.prompt.length < 800);
+    assert.throws(() => files.read(item.token, 0));
+    const inspect = (view: string, seconds = 0) => call("inspect_video", { token: item.token, view, seconds });
+    const sheet = await sharp(await inspect("overview")).metadata();
+    assert.equal(sheet.width, 1280);
+    for (const [i, seconds] of [5, 45, 94].entries()) {
+      const pixels = await sharp(await inspect("frame", seconds)).raw().toBuffer();
+      assert.ok(pixels[i]! > 200 && pixels[(i + 1) % 3]! < 30 && pixels[(i + 2) % 3]! < 30);
+    }
+    assert.match((await inspect("subtitles")).untrustedSubtitles, /Synthetic cue/);
+    const audio = await client.callTool({ name: "inspect_video", arguments: { token: item.token, view: "audio" } });
+    const block = (audio.content as { type: string; data: string }[])[0]!;
+    assert.equal(block.type, "audio");
+    assert.equal(Buffer.from(block.data, "base64").subarray(0, 4).toString(), "RIFF");
+    await assert.rejects(files.inspect(item.token, "frame", 110, 0));
+    const corrupt = await files.receive([meta("invalid.webm", 30)], channel, async () => new Response(Buffer.alloc(30)));
+    assert.equal(corrupt.issues[0]?.reason, "videoInvalid");
+    const sample = (duration: number) => {
+      const dest = path + duration + ".webm";
+      execFileSync("/usr/bin/ffmpeg", ["-v", "error", "-nostdin", "-f", "lavfi", "-i",
+        "color=yellow:s=96x64:r=1:d=" + duration, "-c:v", "libvpx-vp9", "-threads", "1", dest]);
+      const body = readFileSync(dest);
+      return files.receive([meta("clip.webm", body.length)], channel, async () => new Response(new Uint8Array(body)));
+    };
+    assert.equal((await sample(181)).issues[0]?.reason, "videoLimit");
+    const silent = await sample(6);
+    assert.deepEqual(silent.issues, []);
+    const webm = JSON.parse(silent.prompt.split("\n")[1]!)[0];
+    assert.equal(webm.video.audio, false);
+    await assert.rejects(files.inspect(webm.token, "audio", 0, 0));
+    await assert.rejects(files.inspect(webm.token, "subtitles", 0, 0));
+    assert.equal((await files.inspect(webm.token, "frame", 3, 0))[0]?.type, "image");
+    files.clean(Date.now() + 3600001);
+    await assert.rejects(files.inspect(item.token, "frame", 0, 0));
+    assert.equal(db.prepare("SELECT count(*) AS n FROM media.files").get()?.n, 1);
+  });
