@@ -1,7 +1,7 @@
 import { ResponseDenied, type Progress, type Sent, type T3 } from "./t3.js";
 
 export type TurnApi = Pick<T3, "queueDM" | "steerDM" | "progress" | "waitRun">;
-type Clock = { pace?: number; sleep?: (ms: number) => Promise<void>; now?: () => number };
+type Clock = { pace?: number; missing?: number };
 type Entry = Sent & {
   alone: boolean;
   queued: string; // Its original run. T3 cancels this when the message is steered.
@@ -12,7 +12,6 @@ type Entry = Sent & {
 };
 
 const finished = new Set(["completed", "failed", "interrupted", "cancelled", "rolled_back"]);
-const missing = 60_000;
 
 // Follows each owner DM by message ID, because T3 can move a message to another
 // run. A follow-up may join only the run of the DM it follows. Everything else
@@ -22,16 +21,16 @@ export class Turns {
   private loop: Promise<void> | undefined;
   private stopping = false;
   private readonly pace: number;
-  private readonly sleep: (ms: number) => Promise<void>;
-  private readonly now: () => number;
+  private readonly missing: number;
   deliveredAt = 0;
 
   constructor(private api: TurnApi, private reply: (thread: string, run: string) => Promise<string>,
               private report: (reason: string) => void = () => {}, clock: Clock = {}) {
     this.pace = clock.pace ?? 2000;
-    this.sleep = clock.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
-    this.now = clock.now ?? Date.now;
+    this.missing = clock.missing ?? 60_000;
   }
+
+  private sleep(ms: number) { return new Promise<void>(resolve => setTimeout(resolve, ms)); }
 
   // Read directly. Starting the CLI for each DM can outlast a short turn.
   check(thread: string) { return this.api.progress(thread); }
@@ -93,12 +92,12 @@ export class Turns {
 
   private look(thread: string, run: string, settled = false) {
     return this.retry(async () => {
-      const started = this.now();
+      const started = Date.now();
       const wait = await this.api.waitRun(thread, run, this.pace, settled);
       const page = await this.api.progress(thread);
       const ended = !wait.timedOut && finished.has(wait.status);
       // A wait can return early while a question is open. Never spin on it.
-      if (!ended) await this.sleep(Math.max(0, this.pace - (this.now() - started)));
+      if (!ended) await this.sleep(Math.max(0, this.pace - (Date.now() - started)));
       return { wait, page, ended };
     });
   }
@@ -112,12 +111,12 @@ export class Turns {
 
   private async follow(thread: string, head: Entry) {
     // A late steer reappears under a new run once that run starts.
-    for (const start = this.now(); head.steered;) {
+    for (const start = Date.now(); head.steered;) {
       const page = await this.page(thread);
       this.locate(head, page);
       if (!head.steered) break;
       if (this.stopping) return this.left();
-      if (this.now() - start > missing && page.active === undefined) throw new Error("Owner DM not found");
+      if (Date.now() - start > this.missing && page.active === undefined) throw new Error("Owner DM not found");
       await this.sleep(this.pace);
     }
     // T3 can continue a run under a new ID after a restart.
@@ -136,7 +135,7 @@ export class Turns {
       const text = await this.retry(() => this.reply(thread, result));
       if (!text.trim()) throw new Error("No coordinator reply");
       await head.send(text);
-      this.deliveredAt = this.now();
+      this.deliveredAt = Date.now();
       return;
     }
   }
@@ -158,25 +157,31 @@ export class Turns {
     }
   }
 
-  private cover(entry: Entry) {
+  private cover(entry: Entry, error?: Error) {
     this.waiting.splice(this.waiting.indexOf(entry), 1);
-    entry.resolve();
+    if (error) entry.reject(error);
+    else entry.resolve();
   }
 
   // After the run ends, only messages it actually read share its reply.
   // T3 gives an unread one a new run. Wait for that move before going on.
   private async absorb(thread: string, runs: Set<string>, status: string) {
-    for (const start = this.now(); ;) {
+    for (const start = Date.now(); ;) {
       const page = await this.page(thread);
-      let moving = false;
+      const moving: Entry[] = [];
       for (const entry of [...this.waiting]) {
         const item = this.locate(entry, page);
         if (!item || !runs.has(item.runId)) continue;
-        if (item.read || status !== "completed") this.cover(entry);
-        else moving = true;
+        // Stopping a run drops its unread steers. Any other ending moves them.
+        if (item.read || status === "interrupted") this.cover(entry);
+        else moving.push(entry);
       }
-      if (!moving || this.stopping) return;
-      if (this.now() - start > missing) throw new Error("Owner DM not confirmed");
+      if (!moving.length || this.stopping) return;
+      if (Date.now() - start > this.missing) {
+        // Report these without holding back the reply that did finish.
+        for (const entry of moving) this.cover(entry, new Error("Owner DM not confirmed"));
+        return;
+      }
       await this.sleep(this.pace);
     }
   }

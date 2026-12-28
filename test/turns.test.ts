@@ -83,7 +83,7 @@ async function until(ready: () => boolean) {
 
 function setup() {
   const host = new Host(), sent: string[] = [], reports: string[] = [];
-  const turns = new Turns(host, host.reply, r => reports.push(r), { pace: 1 });
+  const turns = new Turns(host, host.reply, r => reports.push(r), { pace: 1, missing: 40 });
   const dm = async (id: string, alone = false) =>
     (await turns.submit("chat", id, id, alone, async text => { sent.push(text); })).done;
   return { host, sent, reports, turns, dm };
@@ -240,6 +240,28 @@ test("a failed turn reports once and later messages still run", async () => {
   host.finish("ok");
   await next;
   assert.deepEqual(sent, ["ok"]);
+});
+
+test("a failed turn does not swallow a steer it never read", async () => {
+  const { host, sent, dm } = setup();
+  const first = dm("a"), late = dm("b");
+  await until(() => host.steers.length === 1);
+  host.finish("", "failed");
+  await assert.rejects(first, /No coordinator reply/);
+  host.finish("b");
+  await late;
+  assert.deepEqual(sent, ["b"]);
+});
+
+test("an unconfirmed steer is reported without holding back the finished reply", async () => {
+  const { host, sent, turns, dm } = setup();
+  const first = dm("a"), lost = dm("b");
+  await until(() => host.steers.length === 1);
+  Object.assign(host.current!, { status: "completed", reply: "a" });
+  await assert.rejects(lost, /not confirmed/);
+  await first;
+  assert.deepEqual(sent, ["a"]);
+  assert.equal(turns.active, false);
 });
 
 test("a failed Discord delivery is not repeated and does not block later messages", async () => {
