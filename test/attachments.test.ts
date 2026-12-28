@@ -1,14 +1,15 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readdirSync, linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { REST } from "discord.js";
 import sharp from "sharp";
 import { Attachments } from "../src/attachments.js";
-import { checkBatch, download, MiB, validate } from "../src/media.js";
+import { checkBatch, download, MiB, sensitive, validate } from "../src/media.js";
 import { deliver, openStore, policy } from "../src/continuity.js";
 import { Coordinator } from "../src/coordinator.js";
 import { sendPrivate } from "../src/private-send.js";
@@ -114,26 +115,28 @@ test("reject CDN confusion, redirects, mismatched metadata, streams, decoders an
     new Response(Buffer.alloc(3)), new Response("abcd"), new Response(Buffer.alloc(4))]) {
     await assert.rejects(download(file, channel, async () => response));
   }
-  for (const sizes of [[0], [-1], [1, 2, 3, 4, 5], [8 * MiB, 1]]) assert.throws(() => checkBatch(sizes));
+  for (const sizes of [[0], [-1], []]) assert.throws(() => checkBatch(sizes));
   await assert.rejects(validate(Buffer.from([255, 255]), "text/plain", false));
   await assert.rejects(validate(await image(), "image/webp", false));
   await assert.rejects(validate(Buffer.from("%PDF-1.4\n%%EOF"), "application/pdf", false));
 });
 
-test("extract a small PDF in the bounded parser process", async () => {
+test("extract all 55 pages of a PDF in the bounded parser process", async () => {
   const stream = "BT /F1 12 Tf 72 720 Td (Readable example) Tj ET";
-  const objects = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+  const objects = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R " +
+    Array.from({ length: 54 }, (_, i) => (6 + i) + " 0 R").join(" ") + "] /Count 55 >>",
     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
     "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", "<< /Length " + stream.length + " >>\nstream\n" + stream + "\nendstream"];
+  objects.push(...Array(54).fill(objects[2]));
   let pdf = "%PDF-1.4\n";
-  let xref = "xref\n0 6\n0000000000 65535 f \n";
+  let xref = "xref\n0 60\n0000000000 65535 f \n";
   for (const [i, value] of objects.entries()) {
     xref += String(pdf.length).padStart(10, "0") + " 00000 n \n";
     pdf += (i + 1) + " 0 obj\n" + value + "\nendobj\n";
   }
-  pdf += xref + "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" + pdf.length + "\n%%EOF\n";
+  pdf += xref + "trailer\n<< /Size 60 /Root 1 0 R >>\nstartxref\n" + pdf.length + "\n%%EOF\n";
   const result = await validate(Buffer.from(pdf), "application/pdf", false);
-  assert.match(result.data.toString(), /Readable example/);
+  assert.equal(result.data.toString().match(/Readable example/g)?.length, 55);
 });
 
 test("file queue survives staging changes, respects quiet hours and sends exact bytes through Discord REST with one receipt", async t => {
@@ -256,7 +259,7 @@ test("camera JPEGs use the complete response despite smaller or larger Discord s
     const file = { ...meta("camera.jpg", size), content_type: "image/jpeg" };
     const result = await download(file, channel, async () => new Response(jpeg,
       { headers: { "Content-Length": String(jpeg.length), "Content-Type": "image/jpeg" } }));
-    const preview = await sharp(result.data).metadata();
+    const preview = await sharp(result.data!).metadata();
     assert.deepEqual([preview.width, preview.height, preview.exif], [32, 80, undefined]);
   }
   for (const ext of ["png", "webp"] as const) {
@@ -265,7 +268,7 @@ test("camera JPEGs use the complete response despite smaller or larger Discord s
   }
 });
 
-test("image intake rejects incomplete transfers, truncated or corrupt images and oversized inputs", async () => {
+test("image intake rejects incomplete transfers, truncated or corrupt images but accepts images above 25 MP", async () => {
   const png = await image();
   const jpeg = await sharp(png).jpeg().toBuffer();
   const file = meta("photo.jpg", jpeg.length);
@@ -274,7 +277,8 @@ test("image intake rejects incomplete transfers, truncated or corrupt images and
       { headers: { "Content-Length": String(length) } })), { reason: "length" });
   }
   const huge = await sharp({ create: { width: 5001, height: 5000, channels: 3, background: "red" } }).jpeg().toBuffer();
-  for (const body of [jpeg.subarray(0, -2), Buffer.alloc(42), huge]) {
+  assert.ok((await download(file, channel, async () => new Response(huge))).data);
+  for (const body of [jpeg.subarray(0, -2), Buffer.alloc(42)]) {
     await assert.rejects(download(file, channel, async () => new Response(body)), { reason: "image" });
   }
   await assert.rejects(download(meta("shot.png", 1), channel, async () => new Response(png.subarray(0, -12))),
@@ -290,7 +294,7 @@ test("image intake rejects incomplete transfers, truncated or corrupt images and
   await assert.rejects(download(file, channel, async () => new Response(new ReadableStream({
     start(controller) { controller.enqueue(jpeg); controller.enqueue(Buffer.alloc(8 * MiB)); },
     cancel() { cancelled = true; },
-  }))), { reason: "size" });
+  }), { headers: { "Content-Length": String(jpeg.length) } })), { reason: "length" });
   assert.ok(cancelled);
   for (const name of ["doc.pdf", "notes.txt", "clip.mp4"]) {
     for (const size of [2, 4]) {
@@ -300,7 +304,7 @@ test("image intake rejects incomplete transfers, truncated or corrupt images and
   }
 });
 
-test("batch charges source bytes before resizing and keeps other valid files after overflow", async t => {
+test("mixed batch accepts more than eight MiB of real images before resizing", async t => {
   const { files } = setup(t);
   const jpeg = await sharp(await image()).jpeg().toBuffer();
   // Valid JPEG comment segments make a large original with a tiny preview.
@@ -312,13 +316,14 @@ test("batch charges source bytes before resizing and keeps other valid files aft
   const small = meta("small.jpg", 8 * MiB, "323456789012345678");
   const intake = await files.receive([photo, photo, note, small], channel,
     async url => new Response(String(url) === note.url ? text : String(url) === small.url ? jpeg : large));
-  assert.deepEqual(intake.issues.map(i => [i.index, i.reason]), [[2, "size"]]);
+  assert.deepEqual(intake.issues, []);
+  assert.match(intake.prompt, /"index":2/);
   assert.match(intake.prompt, /"index":1/);
   assert.match(intake.prompt, /"index":3/);
   assert.match(intake.prompt, /"index":4/);
 });
 
-test("video is opt-in, audio-only files stay unsupported and rejected files do not poison the batch", async t => {
+test("media is opt-in and rejected files do not poison the batch", async t => {
   const { files, connect, client } = setup(t);
   await connect();
   assert.ok(!(await client.listTools()).tools.some(tool => tool.name === "inspect_video"));
@@ -328,11 +333,10 @@ test("video is opt-in, audio-only files stay unsupported and rejected files do n
   let gets = 0;
   const intake = await files.receive([video, meta("sound.wav", 100), shot, shot, shot], channel,
     async () => { gets++; return new Response(png); });
-  assert.equal(gets, 2);
+  assert.equal(gets, 3);
+  assert.match(intake.prompt, /"index":5/);
   assert.match(intake.prompt, /"index":3/);
-  assert.deepEqual(intake.issues.map(i => i.reason), ["videoDisabled", "unsupported", "count"]);
-  await assert.rejects(download({ ...video, size: 50 * MiB + 1 }, channel, async () => assert.fail(), true),
-    { reason: "videoLimit" });
+  assert.deepEqual(intake.issues.map(i => i.reason), ["videoDisabled", "videoDisabled"]);
   await assert.rejects(files.prepare(["clip.mp4"], ""));
 });
 
@@ -371,25 +375,34 @@ test("native access requires explicit opt-in, an inbound clip and a live token e
 });
 
 // Explicit host test because the decoder must never run without isolation.
-test("sandboxed 102-second video over real stdio: timed images, captions, audio, expiry and malformed input",
+test("sandboxed 242-second videos over real stdio: timed images, captions, audio, expiry and malformed input",
   { skip: process.env.TEST_ISOLATED_VIDEO !== "1" }, async t => {
     const { files, connect, call, client, db, path } = setup(t, true, true);
     await connect();
     const srt = path + ".srt";
-    writeFileSync(srt, "1\n00:00:42,000 --> 00:00:47,000\nSynthetic cue\n\n");
+    writeFileSync(srt, "1\n00:00:42,000 --> 00:00:47,000\nSynthetic cue\n\n" +
+      Array.from({ length: 100 }, (_, i) => {
+        const minute = String(1 + Math.floor(i / 60)).padStart(2, "0");
+        const time = "00:" + minute + ":" + String(i % 60).padStart(2, "0");
+        return (i + 2) + "\n" + time + ",000 --> " + time + ",950\n" + "x".repeat(3000) + "\n\n";
+      }).join(""));
     execFileSync("/usr/bin/ffmpeg", ["-v", "error", "-nostdin", "-f", "lavfi", "-i",
-      "color=red:s=480x240:r=2:d=102", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-i", srt,
-      "-vf", "drawbox=c=lime:t=fill:enable='gte(t,34)',drawbox=c=blue:t=fill:enable='gte(t,68)'",
+      "color=red:s=480x240:r=2:d=242", "-f", "lavfi", "-i", "sine=frequency=440:duration=242", "-i", srt,
+      "-vf", "drawbox=c=lime:t=fill:enable='gte(t,80)',drawbox=c=blue:t=fill:enable='gte(t,160)'",
       "-c:v", "libx264", "-threads", "1", "-g", "6", "-c:s", "mov_text", "-c:a", "aac",
       "-movflags", "+faststart", path + ".mp4"]);
-    const clip = readFileSync(path + ".mp4");
+    // A valid top-level free box puts each stream over the old 50 MiB cap.
+    const padding = Buffer.alloc(65 * MiB);
+    padding.writeUInt32BE(padding.length); padding.write("free", 4);
+    const clip = Buffer.concat([readFileSync(path + ".mp4"), padding]);
     const png = await image();
     const file = meta("clip.mp4", clip.length, "543210987654321098");
     const intake = await files.receive([file, file, meta("shot.png", png.length)], channel,
-      async url => new Response(String(url) === file.url ? new Uint8Array(clip) : png));
-    assert.deepEqual(intake.issues.map(i => i.reason), ["videoLimit"]);
+      async url => new Response(String(url) === file.url ? clip : png));
+    assert.deepEqual(intake.issues, []);
+    assert.equal(JSON.parse(intake.prompt.split("\n")[1]!).length, 3);
     const [item] = JSON.parse(intake.prompt.split("\n")[1]!);
-    assert.ok(Math.abs(item.video.seconds - 102) < 1);
+    assert.ok(Math.abs(item.video.seconds - 242) < 1);
     assert.equal(item.video.audio, true);
     assert.ok(intake.prompt.length < 800);
     assert.match(intake.prompt, /Prefer open_video/);
@@ -400,16 +413,19 @@ test("sandboxed 102-second video over real stdio: timed images, captions, audio,
     const inspect = (view: string, seconds = 0) => call("inspect_video", { token: item.token, view, seconds });
     const sheet = await sharp(await inspect("overview")).metadata();
     assert.equal(sheet.width, 1280);
-    for (const [i, seconds] of [5, 45, 94].entries()) {
+    for (const [i, seconds] of [5, 125, 221].entries()) {
       const pixels = await sharp(await inspect("frame", seconds)).raw().toBuffer();
       assert.ok(pixels[i]! > 200 && pixels[(i + 1) % 3]! < 30 && pixels[(i + 2) % 3]! < 30);
     }
     assert.match((await inspect("subtitles")).untrustedSubtitles, /Synthetic cue/);
-    const audio = await client.callTool({ name: "inspect_video", arguments: { token: item.token, view: "audio" } });
+    const later = await call("inspect_video", { token: item.token, view: "subtitles", offset: 270000 });
+    assert.match(later.untrustedSubtitles, /x{1000}/);
+    assert.equal(later.nextOffset, 274000);
+    const audio = await client.callTool({ name: "inspect_video", arguments: { token: item.token, view: "audio", seconds: 201 } });
     const block = (audio.content as { type: string; data: string }[])[0]!;
     assert.equal(block.type, "audio");
     assert.equal(Buffer.from(block.data, "base64").subarray(0, 4).toString(), "RIFF");
-    await assert.rejects(files.inspect(item.token, "frame", 110, 0));
+    await assert.rejects(files.inspect(item.token, "frame", 250, 0));
     const corrupt = await files.receive([meta("invalid.webm", 30)], channel, async () => new Response(Buffer.alloc(30)));
     assert.equal(corrupt.issues[0]?.reason, "videoInvalid");
     const sample = (duration: number) => {
@@ -419,7 +435,18 @@ test("sandboxed 102-second video over real stdio: timed images, captions, audio,
       const body = readFileSync(dest);
       return files.receive([meta("clip.webm", body.length)], channel, async () => new Response(new Uint8Array(body)));
     };
-    assert.equal((await sample(181)).issues[0]?.reason, "videoLimit");
+    assert.deepEqual((await sample(181)).issues, []);
+    const song = path + ".mp3";
+    execFileSync("/usr/bin/ffmpeg", ["-v", "error", "-nostdin", "-f", "lavfi", "-i",
+      "sine=frequency=250:duration=225", song]);
+    const track = readFileSync(song);
+    const music = await files.receive([meta("song.mp3", track.length)], channel, async () => new Response(new Uint8Array(track)));
+    assert.deepEqual(music.issues, []);
+    const entry = JSON.parse(music.prompt.split("\n")[1]!)[0];
+    assert.ok(entry.video.audioOnly);
+    assert.throws(() => files.openVideo(entry.token));
+    await assert.rejects(files.inspect(entry.token, "frame", 5, 0));
+    assert.equal((await files.inspect(entry.token, "audio", 201, 0))[0]?.type, "audio");
     const silent = await sample(6);
     assert.deepEqual(silent.issues, []);
     const webm = JSON.parse(silent.prompt.split("\n")[1]!)[0];
@@ -429,6 +456,167 @@ test("sandboxed 102-second video over real stdio: timed images, captions, audio,
     assert.equal((await files.inspect(webm.token, "frame", 3, 0))[0]?.type, "image");
     files.clean(Date.now() + 3600001);
     assert.equal(existsSync(source.path), false);
+    assert.deepEqual(readdirSync(join(path, "..", "private-media")), []);
     await assert.rejects(files.inspect(item.token, "frame", 0, 0));
     assert.equal(db.prepare("SELECT count(*) AS n FROM media.files").get()?.n, 1);
   });
+
+test("ten private files, multi-byte text paging beyond 512 KiB, disk pressure and cleanup", async t => {
+  const { files, connect, call, path } = setup(t);
+  await connect();
+  const data = Buffer.from("a".repeat(3999) + "💚" + "b".repeat(MiB) + "last");
+  const doc = meta("note.md", data.length);
+  let gets = 0;
+  const batch = await files.receive([meta("huge.txt", Number.MAX_SAFE_INTEGER), ...Array(9).fill(doc)], channel,
+    async () => { gets++; return new Response(data); });
+  assert.equal(gets, 10);
+  assert.deepEqual(batch.issues.map(i => i.reason), ["disk"]);
+  const items = JSON.parse(batch.prompt.split("\n")[1]!);
+  assert.equal(items.length, 9);
+  const token = items[8].token;
+  const first = await call("read_attachment", { token });
+  assert.equal(first.nextOffset, 3999);
+  const next = await call("read_attachment", { token, offset: first.nextOffset });
+  assert.ok(next.untrustedText.startsWith("💚"));
+  assert.equal((await call("read_attachment", { token, offset: data.length - 4 })).untrustedText, "last");
+  assert.equal(readdirSync(join(path, "..", "private-media")).length, 9);
+  files.clean(Date.now() + 86400001);
+  assert.deepEqual(readdirSync(join(path, "..", "private-media")), []);
+});
+
+test("approved batches preserve order and caption, surface partial Discord failure without retries", async t => {
+  const { files, connect, call, db } = setup(t);
+  await connect();
+  const names = Array.from({ length: 13 }, (_, i) => "report-" + i + ".txt");
+  for (const name of names) writeFileSync(join(files.folder, name), "safe");
+  const id = "batched";
+  const args = { id, names, caption: "Reports" };
+  assert.equal((await call("send_owner_files", args)).status, "queued");
+  const seen: string[] = [], nonces = new Set<string>();
+  const now = () => new Date().setUTCHours(12);
+  const service = { async send(_destination: string, payload: { content: string; nonce: string },
+    uploads?: { name: string }[]) {
+    assert.equal(payload.content, seen.length ? "" : "Reports");
+    nonces.add(payload.nonce);
+    seen.push(...uploads!.map(u => u.name));
+    if (seen.length > 10) throw Object.assign(new Error("private"), { status: 413 });
+    return { id: "accepted", content: "" };
+  }, async edit() {} };
+  await assert.rejects(deliver(db, service, now, undefined, files));
+  const status = await call("delivery_status", { id });
+  assert.deepEqual([status.status, status.confirmed, status.total], ["partial", 10, 13]);
+  assert.match(status.failure, /compress/);
+  assert.equal((await call("send_owner_files", args)).duplicate, true);
+  await deliver(db, service, now, undefined, files);
+  assert.deepEqual(seen, names);
+  assert.equal(nonces.size, 2);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM media.files").get()?.n, 0);
+});
+
+test("large valid outbound text splits batches by Discord request size", async t => {
+  const { files, connect, call, db } = setup(t);
+  await connect();
+  const names = ["first.txt", "second.txt"];
+  for (const name of names) writeFileSync(join(files.folder, name), "x".repeat(13 * MiB));
+  const id = "large";
+  assert.equal((await call("send_owner_files", { id, names })).status, "queued");
+  let messages = 0;
+  await deliver(db, { async send(_channel, _payload, uploads) {
+    assert.equal(uploads?.length, 1);
+    assert.equal(uploads[0]?.data.length, 13 * MiB);
+    return { id: String(++messages), content: "" };
+  }, async edit() {} }, () => new Date().setUTCHours(12), undefined, files);
+  assert.equal(messages, 2);
+  assert.equal((await call("delivery_status", { id })).status, "delivered");
+});
+
+test("long runs still trigger the outbound credential filter at the same boundary", () => {
+  const suffix = ".a-3_5x." + "b".repeat(25);
+  for (const n of [22, 23, 30, 31, MiB]) assert.equal(sensitive("a".repeat(n) + suffix), n >= 23);
+});
+
+test("unwritable private spool fails closed and recovers", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async t => {
+  const { files, path } = setup(t);
+  const spool = join(path, "..", "private-media");
+  const receive = () => files.receive([meta("ok.txt", 2)], channel, async () => new Response("ok"));
+  chmodSync(spool, 0o500);
+  try {
+    const failure = await receive();
+    assert.equal(failure.issues[0]?.reason, "storage");
+    assert.equal(failure.prompt, "");
+    assert.deepEqual(readdirSync(spool), []);
+  } finally { chmodSync(spool, 0o700); }
+  assert.deepEqual((await receive()).issues, []);
+});
+
+test("Discord REST surfaces a real loopback HTTP 413 and never replays the snapshot", async t => {
+  const { files, connect, call, db } = setup(t);
+  let requests = 0;
+  const server = createServer((req, res) => {
+    req.resume();
+    requests++;
+    res.writeHead(413, { "content-type": "application/json" });
+    res.end(JSON.stringify({ code: 40005, message: "private" }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const rest = new REST({ api: "http://127.0.0.1:" + address.port, retries: 0 }).setToken("fixture");
+  const discord = { send: sendPrivate(rest, channel), async edit() {} };
+  await connect();
+  const id = "oversize";
+  writeFileSync(join(files.folder, "ok.txt"), text);
+  await call("send_owner_files", { id, names: ["ok.txt"] });
+  const now = () => new Date().setUTCHours(12);
+  await assert.rejects(deliver(db, discord, now, undefined, files));
+  const status = await call("delivery_status", { id });
+  assert.match(status.failure, /compress/);
+  assert.doesNotMatch(status.failure, /private/);
+  await deliver(db, discord, now, undefined, files);
+  assert.equal(requests, 1);
+});
+
+test("quiet hours between batches pause only the unsent files and resume across a restart", async t => {
+  const { files, connect, call, db, path } = setup(t);
+  await connect();
+  const names = Array.from({ length: 13 }, (_, i) => "item" + i + ".txt");
+  for (const name of names) writeFileSync(join(files.folder, name), name);
+  const id = "overnight";
+  await call("send_owner_files", { id, names, caption: "One caption" });
+  let now = new Date().setUTCHours(22, 59, 59, 0);
+  if (now > Date.now()) now -= 86400000;
+  const sent: string[] = [], captions: string[] = [], nonces = new Set<string>();
+  const service = { async send(_channel: string, body: { content: string; nonce: string },
+    uploads?: { name: string; data: Buffer }[]) {
+    captions.push(body.content);
+    nonces.add(body.nonce);
+    for (const file of uploads!) {
+      assert.equal(file.data.toString(), file.name);
+      sent.push(file.name);
+    }
+    now += 2000;
+    return { id: String(sent.length), content: "" };
+  }, async edit() {} };
+  await deliver(db, service, () => now, undefined, files);
+  assert.equal(sent.length, 10);
+  const progress = await call("delivery_status", { id });
+  assert.deepEqual([progress.status, progress.confirmed, progress.total], ["queued", 10, 13]);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM media.files WHERE job=?").get(id)?.n, 3);
+  const resumed = openStore(path, profile.project);
+  try {
+    const pending = new Attachments(resumed, path);
+    await deliver(resumed, service, () => now, undefined, pending);
+    assert.equal(sent.length, 10);
+    writeFileSync(join(files.folder, names[10]!), "changed");
+    now += 8 * 3600000;
+    await deliver(resumed, service, () => now, undefined, pending);
+    await deliver(resumed, service, () => now, undefined, pending);
+    assert.deepEqual(sent, names);
+    assert.deepEqual(captions, ["One caption", ""]);
+    assert.equal(nonces.size, 2);
+    const done = await call("delivery_status", { id });
+    assert.deepEqual([done.status, done.confirmed], ["delivered", 13]);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM media.files WHERE job=?").get(id)?.n, 0);
+  } finally { resumed.close(); }
+});

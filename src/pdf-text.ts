@@ -1,15 +1,27 @@
-// Run in a short-lived, memory-limited process. Never send parser diagnostics to MCP.
-import { getDocumentProxy, extractText } from "unpdf";
+// One page at a time in a separate, memory-limited process. No parser diagnostics leave it.
+import { getDocumentProxy } from "unpdf";
+import { closeSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { ensureSpace } from "./resources.js";
+import { IntakeError } from "./intake.js";
 
 console.log = console.warn = console.info = () => {};
 try {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) chunks.push(chunk);
-  const pdf = await getDocumentProxy(new Uint8Array(Buffer.concat(chunks)), {
+  const [, , source, dest] = process.argv;
+  const pdf = await getDocumentProxy(new Uint8Array(readFileSync(source!)), {
     useSystemFonts: false, useWorkerFetch: false, verbosity: 0,
   });
-  if (pdf.numPages > 50) throw new Error();
-  const { text } = await extractText(pdf, { mergePages: true });
-  if (!text.trim() || Buffer.byteLength(text) > 512 * 1024) throw new Error();
-  process.stdout.write(text);
-} catch { process.exitCode = 1; }
+  const fd = openSync(dest!, "wx", 0o600);
+  try {
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const page = await pdf.getPage(i);
+      const content = await page.getTextContent();
+      const text = content.items.map(item => "str" in item ? item.str : "").join(" ") + "\n";
+      ensureSpace(dirname(dest!), Buffer.byteLength(text));
+      writeFileSync(fd, text);
+      page.cleanup();
+    }
+  } finally { closeSync(fd); }
+} catch (e) {
+  process.exitCode = e instanceof IntakeError || (e as NodeJS.ErrnoException).code === "ENOSPC" ? 2 : 1;
+}
