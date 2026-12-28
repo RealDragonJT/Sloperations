@@ -17,6 +17,7 @@ export type Call = (method: "events/poll" | "tools/call", params: object) => Pro
 // Request run history past the message range. Never acknowledge a child result
 // by fetching its final message as a side effect of checking a handoff.
 export const metadataOnly = { runLimit: 50, afterPosition: 2147483647, limit: 1, maxCharsPerItem: 1 } as const;
+export const activityPage = { view: "messages", limit: 25, maxCharsPerItem: 1, runLimit: 25 } as const;
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -104,6 +105,29 @@ export class T3 {
         status === "interrupted" || status === "rolled_back") {
       return { status, ended: Date.parse(completedAt) } as const;
     }
+  }
+
+  async ownerActivity(threadId: string, projectId: string, now: number) {
+    if (this.environmentId) throw new Error("Activity is local only");
+    const data = await this.tool("t3_thread_read", { threadId, ...activityPage });
+    if (!record(data) || !record(data.thread) || data.thread.threadId !== threadId ||
+        data.thread.projectId !== projectId || data.thread.movedTo || data.thread.archived ||
+        !Array.isArray(data.items) || !Array.isArray(data.recentRuns)) throw new Error("Invalid activity page");
+    let latest: number | undefined;
+    for (const item of data.items) {
+      if (!record(item) || item.type !== "user_message" || item.createdBy !== "user" ||
+          (item.creationSource !== "web" && item.creationSource !== "mobile") ||
+          item.senderThreadId != null || (item.sourceThreadId != null && item.sourceThreadId !== threadId) ||
+          (item.visibility != null && item.visibility !== "local") ||
+          !nonempty(item.runId) || !nonempty(item.updatedAt)) continue;
+      const run = data.recentRuns.find(r => record(r) && r.runId === item.runId);
+      if (!record(run) || !nonempty(run.requestedAt)) continue;
+      // Neither a late edit nor a delayed replay starts a fresh window.
+      const updated = Date.parse(item.updatedAt), requested = Date.parse(run.requestedAt);
+      const at = Math.min(updated, requested);
+      if (Number.isFinite(at) && updated <= now && requested <= now && at > (latest ?? 0)) latest = at;
+    }
+    return latest;
   }
 
   async links() {

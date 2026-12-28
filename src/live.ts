@@ -13,6 +13,7 @@ import { machines, Router } from "./routing.js";
 import { Fleet } from "./fleet.js";
 import { deliver, openStore, policy } from "./continuity.js";
 import { reconcile } from "./handoffs.js";
+import { activityProbe, noteDM } from "./activity.js";
 
 const log = (message: string) => console.log(message);
 
@@ -38,8 +39,10 @@ async function start() {
   const guild = discordId("DISCORD_GUILD_ID");
   const machine = setting("MACHINE_ALIAS");
   const grant = process.env.T3_ANSWER_TOKEN_FILE;
+  const checkChat = process.env.COORDINATOR_T3_ACTIVITY === "true";
+  const activityThread = () => coordinator.threadId();
   const call = localMcp(Number(setting("T3_PORT")), cli, fetch,
-    grant ? readFileSync(grant, "utf8").trim() : undefined);
+    grant ? readFileSync(grant, "utf8").trim() : undefined, checkChat ? activityThread : undefined);
   const t3 = new T3(call);
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.DirectMessages],
@@ -83,6 +86,7 @@ async function start() {
     eventsReady: () => initialized,
     ...owner, project, provider: setting("T3_PROVIDER"), model: setting("T3_MODEL"),
   }, cli);
+  const probe = store && checkChat ? activityProbe(store, t3, activityThread, project) : undefined;
   const shareQuestions = process.env.SHARE_QUESTIONS === "true";
   const sources = new Map<string, Source>([
     [machine, { t3, shareQuestions }],
@@ -105,7 +109,7 @@ async function start() {
   }
   function drain() {
     if (!store || stopping) return;
-    delivery = deliver(store, discord)
+    delivery = deliver(store, discord, Date.now, probe)
       .catch(() => log("Coordinator DM delivery pending"))
       .finally(() => {
         if (!stopping) deliveryTimer = setTimeout(drain, 5000);
@@ -200,6 +204,10 @@ async function start() {
   };
   async function handle(event: Message & { id: string }) {
     if (stopping || !isOwnerDM(owner, event)) return;
+    if (store) {
+      try { noteDM(store, owner, event); }
+      catch { log("Could not record DM activity"); }
+    }
     if (event.type === 19) {
       const outcome = await bridge.reply(event);
       if (outcome === "invalid") await send("That choice isn't available. Reply to the original question.");
