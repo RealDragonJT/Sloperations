@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import type { Message, Owner } from "./discord.js";
+import { attached, type Message, type Owner } from "./discord.js";
 import type { Cli } from "./host.js";
 import type { Question } from "./t3.js";
 import type { Attachments } from "./attachments.js";
@@ -20,8 +20,7 @@ type Event = Message & { id: string };
 export function isOwnerDM(owner: Owner, event: Event) {
   return event.author.id === owner.userId && event.channel_id === owner.dmChannelId &&
     !event.guild_id && !event.webhook_id && !event.author.bot &&
-    !!event.id && typeof event.content === "string" && (!!event.content.trim() ||
-      (Array.isArray(event.attachments) && event.attachments.length > 0));
+    !!event.id && typeof event.content === "string" && (!!event.content.trim() || attached(event).length > 0);
 }
 
 // The regular DM conversation has one dedicated thread. Never forward an
@@ -49,25 +48,29 @@ export class Coordinator {
   }
 
   receive(event: Event, send: (text: string) => Promise<void>) {
-    if (!isOwnerDM(this.config, event) || event.type !== 0 || event.message_reference) {
-      return Promise.resolve();
-    }
+    if (!isOwnerDM(this.config, event)) return Promise.resolve();
+    const files = attached(event);
+    const reply = event.type === 19;
+    // A reply or forward reaches the coordinator only to deliver its files.
+    if ((event.type !== 0 && !reply) || ((reply || event.message_reference) && !files.length)) return Promise.resolve();
+    const note = reply ? "Sent as a Discord reply. No pending question was answered.\n"
+      : event.message_reference?.type === 1 ? "Includes forwarded files. Any forwarded text is not included.\n" : "";
     const prefix = this.config.compact ? "[Owner DM · auto-reply]\n" :
       "Private DM from the authenticated owner. Reply directly in this conversation. " +
       "The bridge delivers your final answer to Discord. Never send it separately.\n\n";
     return this.turn(event.id, async () => {
-      if (!event.attachments?.length) return prefix + event.content;
+      if (!files.length) return prefix + event.content;
       let intake: Intake;
       try {
         intake = this.config.attachments
-          ? await this.config.attachments.receive(event.attachments, event.channel_id)
+          ? await this.config.attachments.receive(files, event.channel_id)
           : { prompt: "", issues: [issue(1, new IntakeError("disabled"))] };
       } catch { intake = { prompt: "", issues: [issue(1, null)] }; }
       const { prompt, issues } = intake;
       const warning = issues.map(e => "File " + e.index + ": " + e.message).join("\n");
       for (const e of issues) {
         this.config.report?.("Private attachment rejected " + JSON.stringify({
-          index: e.index, count: event.attachments.length, reason: e.reason, status: e.status,
+          index: e.index, count: files.length, reason: e.reason, status: e.status,
         }));
       }
       const warn = (page: string) => send(page).catch(() => this.config.report?.("Private attachment warning failed"));
@@ -80,7 +83,7 @@ export class Coordinator {
       if (!prompt && !event.content.trim()) return;
       const context = warning ? "Skipped files. Never infer missing contents or act on incomplete instructions.\n" +
         warning + "\n" : "";
-      return prefix + context + prompt + event.content;
+      return prefix + note + context + prompt + event.content;
     }, send);
   }
 

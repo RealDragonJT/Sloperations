@@ -1,21 +1,26 @@
 import { spawn } from "node:child_process";
+import { closeSync, fstatSync, openSync, rmSync } from "node:fs";
+import { dirname } from "node:path";
 import { IntakeError } from "./intake.js";
+import { ensureSpace } from "./resources.js";
 
 type Source = string | Buffer;
-export const videoTTL = 3600000;
 export type VideoInfo = { seconds: number; audio: boolean; audioOnly?: boolean; subtitles: number[] };
+export type Probe = { type: string; video: VideoInfo };
 export type View = "overview" | "frame" | "audio" | "subtitles";
 const base = ["-v", "error", "-max_alloc", "134217728", "-threads", "2",
   "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,mp3,flac,wav,ogg"];
 const invalid = () => new IntakeError("videoInvalid");
 
 // Feed a seekable private copy to the namespace. No host media paths, shell,
-// network, credentials or fallback to a host decoder.
-function decode(data: Source, tool: "ffprobe" | "ffmpeg", args: string[], bytes: number, page?: number) {
+// network, credentials or fallback to a host decoder. An output descriptor
+// streams a size-limited file and allows a full pass over a long recording.
+function decode(data: Source, tool: "ffprobe" | "ffmpeg", args: string[], bytes: number, page?: number, output?: number) {
   if (process.platform !== "linux") throw new IntakeError("decoder");
   return new Promise<Buffer>((resolve, reject) => {
     const child = spawn("/usr/bin/prlimit", [
-      "--as=1073741824", "--cpu=10", "--core=0", "--nofile=64", "--",
+      "--as=1073741824", "--cpu=" + (output === undefined ? 10 : 120), "--core=0",
+      ...(output === undefined ? [] : ["--fsize=" + bytes]), "--nofile=64", "--",
       "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns",
       "--new-session", "--die-with-parent", "--ro-bind", "/usr/lib", "/usr/lib",
       "--ro-bind", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib", "/lib",
@@ -23,11 +28,12 @@ function decode(data: Source, tool: "ffprobe" | "ffmpeg", args: string[], bytes:
       "--ro-bind", "/usr/bin/" + tool, "/decoder",
       ...(typeof data === "string" ? ["--ro-bind", data, "/clip"] : ["--ro-bind-data", "0", "/clip"]),
       "--", "/decoder", ...base, ...args,
-    ], { env: {}, timeout: 12000, killSignal: "SIGKILL" });
+    ], { env: {}, timeout: output === undefined ? 12000 : 120000, killSignal: "SIGKILL",
+      stdio: ["pipe", output ?? "pipe", "pipe"] });
     const parts: Buffer[] = [];
     let count = 0, diagnostic = "", overflow = false;
-    child.stderr.on("data", chunk => { if (diagnostic.length < 256) diagnostic += chunk.toString().slice(0, 256); });
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.stderr!.on("data", chunk => { if (diagnostic.length < 256) diagnostic += chunk.toString().slice(0, 256); });
+    child.stdout?.on("data", (chunk: Buffer) => {
       const start = count;
       count += chunk.length;
       if (page !== undefined) {
@@ -41,45 +47,65 @@ function decode(data: Source, tool: "ffprobe" | "ffmpeg", args: string[], bytes:
     child.on("close", (code, signal) => {
       if (overflow || /Cannot allocate memory/i.test(diagnostic)) return reject(new IntakeError("memory"));
       if (signal || code === 137 || code === 152) return reject(new IntakeError("timeout"));
-      if (code === 0 && count) return resolve(Buffer.concat(parts));
+      if (code === 0 && (count || output !== undefined)) return resolve(Buffer.concat(parts));
       reject(/^(bwrap|prlimit):/.test(diagnostic) ? new IntakeError("decoder") : invalid());
     });
-    child.stdin.on("error", () => {});
-    child.stdin.end(typeof data === "string" ? undefined : data);
+    child.stdin!.on("error", () => {});
+    child.stdin!.end(typeof data === "string" ? undefined : data);
   });
 }
 
 type Stream = { index: number; codec_type: string; codec_name: string; height: number; width: number;
   disposition?: { attached_pic?: number } };
 
-export async function probeVideo(data: Source, mime: string): Promise<VideoInfo> {
+// Detect the container and streams from content. Demuxer families are shared and
+// attached album art is not a movie, so names and MIME labels never decide.
+export async function probeVideo(data: Source): Promise<Probe> {
   const raw = await decode(data, "ffprobe", ["-show_entries",
-    "stream=index,codec_type,codec_name,width,height:stream_disposition=attached_pic:format=format_name,duration",
+    "stream=index,codec_type,codec_name,width,height:stream_disposition=attached_pic:" +
+      "format=format_name,duration:format_tags=major_brand",
     "-of", "json", "/clip"], Math.floor(process.availableMemory() / 16));
-  const info = JSON.parse(raw.toString()) as { streams: Stream[]; format: { duration: string; format_name: string } };
-  const seconds = Number(info.format.duration);
+  const info = JSON.parse(raw.toString()) as { streams?: Stream[];
+    format?: { duration?: string; format_name?: string; tags?: { major_brand?: string } } };
+  const seconds = Number(info.format?.duration);
+  const formats = info.format?.format_name?.split(",") ?? [];
+  const streams = info.streams ?? [];
   if (!Number.isFinite(seconds) || seconds <= 0) throw invalid();
-  const formats = info.format.format_name.split(",");
-  const video = info.streams.find(s => s.codec_type === "video" && !s.disposition?.attached_pic);
-  if (mime.startsWith("audio/")) {
-    const expected = mime === "audio/mpeg" ? "mp3" : mime === "audio/mp4" ? "mov" : mime.slice(6);
-    if (!formats.includes(expected) || video) throw new IntakeError("mismatch");
-    if (!info.streams.some(s => s.codec_type === "audio")) throw invalid();
-    await extract(data, 0, ["-map", "0:a:0", "-t", "1", "-ac", "1", "-ar", "16000", "-f", "s16le"], 32000);
-    return { seconds, audio: true, audioOnly: true, subtitles: [] };
+  const video = streams.find(s => s.codec_type === "video" && !s.disposition?.attached_pic);
+  const audio = streams.some(s => s.codec_type === "audio");
+  if (!video) {
+    if (!audio) throw invalid();
+    return { type: formats.includes("mov") ? "audio/mp4" : "audio/*", video: { seconds, audio: true, audioOnly: true, subtitles: [] } };
   }
-  if (!formats.includes(mime === "video/webm" ? "webm" : "mov")) throw new IntakeError("mismatch");
-  if (!video || !["h264", "hevc", "vp8", "vp9", "av1", "mpeg4"].includes(video.codec_name) ||
+  if (!["h264", "hevc", "vp8", "vp9", "av1", "mpeg4"].includes(video.codec_name) ||
       !(video.width > 0 && video.height > 0 && Number.isSafeInteger(video.width * video.height))) throw invalid();
-  await frame(data, 0, 320);
-  return { seconds, audio: info.streams.some(s => s.codec_type === "audio"),
-    subtitles: info.streams.filter(s => s.codec_type === "subtitle" &&
-      ["subrip", "mov_text", "webvtt", "ass", "ssa"].includes(s.codec_name)).map(s => s.index) };
+  const brand = info.format?.tags?.major_brand?.trim();
+  const type = formats.includes("webm") ? "video/webm"
+    : formats.includes("mov") && brand && brand !== "qt" ? "video/mp4" : "video/quicktime";
+  return { type, video: { seconds, audio,
+    subtitles: streams.filter(s => s.codec_type === "subtitle" &&
+      ["subrip", "mov_text", "webvtt", "ass", "ssa"].includes(s.codec_name)).map(s => s.index) } };
 }
 
 function extract(data: Source, at: number, args: string[], bytes: number, page?: number) {
   return decode(data, "ffmpeg", ["-nostdin", "-filter_threads", "1", "-ss", String(at),
     "-i", "/clip", ...args, "pipe:1"], bytes, page);
+}
+
+// Constant bitrate keeps seeks accurate without a header that needs rewriting.
+export async function toMp3(data: Source, seconds: number, dest: string) {
+  const limit = Math.ceil(seconds * 17000) + 1048576;
+  ensureSpace(dirname(dest), limit);
+  const fd = openSync(dest, "wx", 0o600);
+  try {
+    await decode(data, "ffmpeg", ["-nostdin", "-i", "/clip", "-map", "0:a:0", "-map_metadata", "-1",
+      "-c:a", "libmp3lame", "-b:a", "128k", "-ac", "2", "-ar", "44100", "-write_xing", "0", "-id3v2_version", "0",
+      "-f", "mp3", "pipe:1"], limit, undefined, fd);
+    if (!fstatSync(fd).size) throw invalid();
+  } catch (e) {
+    rmSync(dest, { force: true });
+    throw e;
+  } finally { closeSync(fd); }
 }
 
 function frame(data: Source, at: number, side: number) {
@@ -110,6 +136,8 @@ export async function inspectVideo(data: Source, info: VideoInfo, view: View, se
                                    track?: number) {
   const image = (jpeg: Buffer) => ({ type: "image" as const, mimeType: "image/jpeg", data: jpeg.toString("base64") });
   const text = (value: unknown) => ({ type: "text" as const, text: JSON.stringify(value) });
+  // Audio has no contact sheet. Its duration is the useful overview.
+  if (info.audioOnly && view === "overview") return [text(info)];
   if (!(seconds >= 0 && seconds < info.seconds) || (info.audioOnly && view !== "audio"))
     throw new IntakeError("selection");
   if (view === "subtitles") {
