@@ -1,4 +1,5 @@
 import type { Question } from "./t3.js";
+import type { Attachment, Upload } from "./media.js";
 
 export type Owner = { userId: string; dmChannelId: string };
 export type Body = {
@@ -7,13 +8,14 @@ export type Body = {
   flags: 4;
 };
 export type Discord = {
-  send(channelId: string, body: Body & { nonce: string; enforce_nonce: true }):
+  send(channelId: string, body: Body & { nonce: string; enforce_nonce: true }, files?: Upload[]):
     Promise<{ id: string; content: string }>;
   edit(channelId: string, messageId: string, body: Body): Promise<void>;
 };
 
 // Only accept original MESSAGE_CREATE events from an authenticated gateway.
 export type Message = {
+  attachments?: Attachment[];
   type: number;
   channel_id: string;
   guild_id?: string;
