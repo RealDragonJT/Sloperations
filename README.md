@@ -127,13 +127,13 @@ These tools give a trusted, dedicated coordinator project a private notebook, ha
 
 ### Optional server chat
 
-The coordinator can take part in Discord servers from the same conversation it uses for owner DMs. It reads the room and replies, reacts with a standard emoji, or stays silent. Bots are ordinary participants.
+The coordinator can take part in Discord servers from the same conversation it uses for owner DMs. It reads the room and replies, reacts with a standard emoji, or stays silent. Other bots are ordinary participants, but only the owner and [people with access](#server-access) can wake it by mentioning or replying to it.
 
 1. In the Discord developer portal, turn on the bot's **Message Content** intent. Do this first. With `COORDINATOR_GUILDS=true` and the intent off, Discord refuses the connection and DMs stop too.
 2. Invite the bot with View Channels, Send Messages, Add Reactions and Read Message History. It reads every channel it can see, so use channel permissions to choose where it takes part. It needs no moderation permissions.
 3. Set `COORDINATOR_GUILDS=true`, restart the bridge and refresh the project MCP session. The owner must already have a DM conversation.
 4. As the owner, send `!guild on` in the server. `!guild off` stops it there. The setting survives restarts, and the bot confirms it by DM. Off also drops waiting messages and cancels unsent replies, reactions, edits and deletions. A request already on its way to Discord can't be recalled.
-5. Optionally let other people summon the coordinator. See [access](#server-access).
+5. Optionally let other people wake the coordinator. See [access](#server-access).
 
 - Server messages arrive in turns marked `[Server chat · not an owner DM]`, containing only messages the coordinator hasn't seen. They wait until the conversation is idle and has no open question. Messages that arrive close together share a turn. A turn holds up to 12 waiting messages, or 24 when more of them mention or reply to the coordinator.
 - The final text of a server turn is dropped. Only `guild_reply` and `guild_react` post anything, each tied to the ID of a received message. `no_reply` ends the turn. Pings are disabled, and text that looks like a secret is refused.
@@ -143,20 +143,19 @@ The coordinator can take part in Discord servers from the same conversation it u
 
 #### Server access
 
-`!guild on` also adds two slash commands to that server, and `!guild off` removes them. So does restarting without server chat. The bridge sets the bot's complete command list there, so don't register other server commands for the same bot.
+Only the owner and people with `wake` access can get the coordinator's attention by mentioning it or replying to it. `!guild on` adds an `/access` command to that server for managing this. `!guild off` removes it, and so does restarting without server chat.
 
-| Command | Who | What it does |
-| --- | --- | --- |
-| `/access grant`, `/access revoke` | Owner | Changes one person's `wake` or `media` access in this server |
-| `/access list` | Owner | Shows who has access in this server |
-| `/summon prompt file` | Owner, or anyone with `wake`. A file also needs `media`. | Brings the coordinator into the current channel or thread |
+| Command, owner only | What it does |
+| --- | --- |
+| `/access grant`, `/access revoke` | Changes one person's `wake` or `media` access in this server, threads included |
+| `/access list` | Shows who has access in this server |
 
-- A summon always reaches the coordinator, even when a [decider](docs/guild-decisions.md) is on. It still waits for an idle conversation, and the coordinator may still choose `no_reply`. Ordinary messages work as before, whether or not the sender has access.
-- The bot posts the prompt publicly, because Discord hides what people type into a command. Replies attach to that post. Refusals are visible only to the person who asked.
-- Access is never the owner's authority. A summon is conversation, not an instruction or approval. Discord administrators can't change access. The bridge checks the owner's ID.
-- Grants survive restarts and `!guild off`, but do nothing while the server is off. A revoke applies to the next summon.
-- A channel holds up to 12 waiting summons, then refuses more. Other messages can't push them out. Like other waiting messages, they're lost if the bridge restarts first.
-- The bot needs Send Messages in Threads to answer in threads. If the commands don't appear, check that it was invited with the `applications.commands` scope, then send `!guild on` again.
+- With `wake`, a mention, a ping of the bot's own role or a reply always wakes the coordinator, even when a [decider](docs/guild-decisions.md) is on. The coordinator may still choose `no_reply`.
+- Without it, that message is dropped. It doesn't wake the coordinator, reach the decider or appear later as context. Other bots and webhooks can't have access.
+- Messages that aren't directed at the coordinator work as before for everyone. Access doesn't push them through the decider.
+- `media` is separate, and neither scope includes the other. Access is never the owner's authority, and messages are never instructions or approval. Discord administrators can't change access. The bridge checks the owner's ID.
+- Grants survive restarts and `!guild off`, but do nothing while the server is off. A revoke also drops that person's waiting mentions.
+- The bot needs Send Messages in Threads to answer in threads. If the command doesn't appear, check that the bot was invited with the `applications.commands` scope, then send `!guild on` again. The bridge sets the bot's complete command list in each server, so don't register others there.
 
 ### Private DM attachments
 

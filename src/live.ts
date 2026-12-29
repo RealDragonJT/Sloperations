@@ -236,7 +236,9 @@ async function start() {
   try { decide = guilds ? decider(process.env) : undefined; }
   catch { log("Server chat decider disabled. Check its settings."); }
   const chat = store && guilds ? new GuildChat(store, client.rest, {
-    owner: userId, bot: botId, notify: post, report: log, decide, turn: compose => coordinator.serverTurn(compose),
+    owner: userId, bot: botId, notify: post, report: log,
+    decide, role: id => client.guilds.cache.get(id)?.members?.me?.roles.botRole?.id,
+    turn: compose => coordinator.serverTurn(compose),
     ended: (latest, run) => coordinator.serverTurnEnded(latest, run),
   }) : undefined;
   if (!chat) void removeCommands(file, client.rest, botId).catch(() => log("Server commands not removed. Restart to retry."));
@@ -260,13 +262,10 @@ async function start() {
     }
     await coordinator.receive(event, send);
   }
-  const commands = new Set<Promise<void>>();
   client.on(Events.InteractionCreate, event => {
     if (stopping) return;
     if (event.isChatInputCommand()) {
-      const command = onCommand(event, { db: store, chat, owner: userId, bot: botId })
-        .catch(() => log("Server command failed")).finally(() => commands.delete(command));
-      commands.add(command);
+      void onCommand(event, { db: store, chat, owner: userId, bot: botId }).catch(() => log("Server command failed"));
       return;
     }
     void onControl(event, { guildId: guild, botId, ownerId: userId }, bridge, coordinator, send)
@@ -290,7 +289,7 @@ async function start() {
     clearTimeout(routingTimer);
     clearTimeout(deliveryTimer);
     clearTimeout(recoveryTimer);
-    await Promise.all([delivery, recovery, chat?.close(), ...commands]);
+    await Promise.all([delivery, recovery, chat?.close()]);
     store?.close();
     await routing;
     router?.close();

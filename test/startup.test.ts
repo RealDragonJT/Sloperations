@@ -49,16 +49,14 @@ test("the real bridge starts with server chat, keeps DMs separate and stops clea
     [dms, "Server chat is on for that server."],
     ["/channels/910000000000000001/messages", "Public reply"],
     [dms, "Server chat is off for that server."],
-    [dms, "Server chat is on for that server."],
     [dms, "PRIVATE answer"],
   ]);
-  assert.equal(sends.length, 2);
-  assert.match(sends[1]!.input, /"channel":"910000000000000002".*SUMMON hello.*"summon":true/);
-  assert.deepEqual(seen.filter(s => s.kind === "commands").map(s => [s.path, (s.body as unknown as object[]).length]),
-    [2, 0, 2].map(n => ["/applications/920000000000000001/guilds/900000000000000002/commands", n]));
+  assert.equal(sends.length, 1);
   assert.match(sends[0]!.input, /PUBLIC hello/);
-  assert.match(seen.find(s => s.kind === "edit")!.body.content, /couldn't be sent/, "a command open at shutdown finishes first");
-  assert.doesNotMatch(sends[0]!.input, /PRIVATE|before it is on|after it is off/);
+  assert.doesNotMatch(sends[0]!.input, /PRIVATE|before it is on|ungranted ping|after it is off/);
+  assert.match(seen.find(s => s.kind === "answer")!.body.content, /can now wake/);
+  assert.deepEqual(seen.filter(s => s.kind === "commands").map(s => [s.path, (s.body as unknown as object[]).length]),
+    [1, 0].map(n => ["/applications/920000000000000001/guilds/900000000000000002/commands", n]));
   // The steering grant carries the owner's DM and nothing from the server.
   const grants = seen.filter(s => s.kind === "grant");
   assert.equal(grants.length, 1);

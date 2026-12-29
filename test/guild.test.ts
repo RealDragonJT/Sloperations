@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { REST } from "discord.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { setAccess } from "../src/access.js";
 import { openStore, policy } from "../src/continuity.js";
 import { Coordinator } from "../src/coordinator.js";
 import { GuildChat, guidance, queuePost, recentPosts, type GuildEvent } from "../src/guild.js";
@@ -43,6 +44,7 @@ function setup(t: TestContext, options: { decide?: Decide } = {}) {
   const reopen = (env: NodeJS.ProcessEnv) => openStore(file, "test", profile, policy(env));
   const open = () => reopen({ COORDINATOR_GUILDS: "true" });
   const db = open();
+  for (const guild of [server, "900000000000000002"]) setAccess(db, guild, guest.id, "wake", true); // Gated in access.test.ts.
 
   const reports: string[] = [];
   // One T3 conversation. Runs happen one at a time, in order.
