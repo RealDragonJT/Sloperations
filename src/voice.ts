@@ -5,12 +5,9 @@ import { invalidText, sensitive } from "./media.js";
 export type VoiceNote = { data: Buffer; seconds: number; waveform: string };
 type Reason = "credits" | "length" | "content" | "service" | "encoding" | "Discord";
 
-// Plan credits that a reply may never touch, and the ceiling for one reply.
-export const creditReserve = 10_000;
+// Replies are text once this few plan credits are left. One reply may dip below it.
+export const lowCredits = 10_000;
 const longest = 2000;
-// v3 costs at most one credit per character. API requests can cost less.
-const creditsPerCharacter = 1;
-const settling = 10 * 60_000;
 
 const marker = /^\s*\[voice\]\s*/i;
 const direction = /\[[a-z][a-z ,'’-]{0,40}\](?!\()\s*/gi;
@@ -20,7 +17,6 @@ export class VoiceError extends Error {
 
 const profile = z.strictObject({
   voiceId: z.string().regex(/^[a-zA-Z0-9]{10,40}$/),
-  // The credit ceiling above holds for this model only.
   modelId: z.literal("eleven_v3"),
   settings: z.strictObject({
     stability: z.number().min(0).max(1).optional(),
@@ -73,8 +69,7 @@ export function elevenLabs({ key, profile }: { key: string; profile: VoiceProfil
         body: JSON.stringify({ text, model_id: profile.modelId, ...(profile.settings ? { voice_settings: profile.settings } : {}) }),
       });
       if (response.status !== 200) throw new VoiceError("service");
-      const cost = response.headers.get("character-cost");
-      return { audio: await capped(response, 8 * 1024 * 1024), cost: cost === null ? undefined : Number(cost) };
+      return capped(response, 8 * 1024 * 1024);
     },
   };
 }
@@ -86,18 +81,15 @@ type Parts = {
   send: (id: string, note: VoiceNote) => Promise<boolean>;
   text: (text: string) => Promise<void>;
   report?: (reason: string) => void;
-  now?: () => number;
 };
 
 // Delivers a final reply once, as speech or as text.
 export class Speaker {
-  private spent: { at: number; cost: number }[] = [];
-  private stopped = false;
   private turn = Promise.resolve();
 
   constructor(private parts: Parts) {}
 
-  get enabled() { return !!this.parts.provider && !this.stopped; }
+  get enabled() { return !!this.parts.provider; }
 
   async reply(content: string, id: string) {
     if (!marker.test(content)) return this.parts.text(content);
@@ -106,7 +98,7 @@ export class Speaker {
     if (!plain) throw new Error("No coordinator reply");
     // Question discussions have no Discord message ID and stay text.
     if (!this.enabled || !/^\d+$/.test(id)) return this.parts.text(plain);
-    // One at a time, so two replies cannot both claim the same credits.
+    // One at a time, even when two DM paths finish together.
     const speech = this.turn.then(() => this.speak(spoken));
     this.turn = speech.then(() => {}, () => {});
     let reason: Reason = "Discord";
@@ -127,20 +119,11 @@ export class Speaker {
   private async speak(text: string) {
     if (text.length > longest) throw new VoiceError("length");
     if (invalidText.test(text) || sensitive(text)) throw new VoiceError("content");
-    const provider = this.parts.provider!, now = this.parts.now ?? Date.now;
-    const cost = text.length * creditsPerCharacter;
+    const provider = this.parts.provider!;
     const left = await provider.balance().catch(() => { throw new VoiceError("credits"); });
-    // The provider can report usage late. Count recent replies again until it settles.
-    this.spent = this.spent.filter(s => s.at > now() - settling);
-    const recent = this.spent.reduce((sum, s) => sum + s.cost, 0);
-    if (this.stopped || !(left - recent - cost >= creditReserve)) throw new VoiceError("credits");
-    // Claim first and never retry. A failed request may still have been charged.
-    this.spent.push({ at: now(), cost });
-    const made = await provider.speak(text).catch(() => { throw new VoiceError("service"); });
-    if (made.cost !== undefined && !(made.cost <= cost)) {
-      this.stopped = true;
-      this.parts.report?.("Voice replies stopped. A request cost more than expected.");
-    }
-    return this.parts.encode(made.audio).catch(() => { throw new VoiceError("encoding"); });
+    if (!(left > lowCredits)) throw new VoiceError("credits");
+    // Never retry. A failed request may still have been charged.
+    const audio = await provider.speak(text).catch(() => { throw new VoiceError("service"); });
+    return this.parts.encode(audio).catch(() => { throw new VoiceError("encoding"); });
   }
 }
