@@ -240,8 +240,20 @@ test("lost Discord receipts are settled by looking for the message", async () =>
 
 test("only the owner's own voice note or request allows speech", async () => {
   const event = { id: spoken.id, channel_id: channel, type: 0, content: "", author: { id: "423456789012345678" } };
-  assert.deepEqual(voiceRequest({ ...event, content: "Any news?" }), { note: false, allowed: false });
-  assert.deepEqual(voiceRequest({ ...event, content: "Say that in your voice" }), { note: false, allowed: true });
+  const allowed = (content: string, flags = 0) => voiceRequest({ ...event, content, flags }).allowed;
+  for (const content of ["Say that in your voice", "Can you read it out loud?", "Hey Astra, reply with a voice note", "Speak to me",
+    "Thanks! Now tell me the plan aloud", "I want to hear your voice", "Could you please send me a voice message?", "Use your voice"]) {
+    assert.equal(allowed(content), true, content);
+  }
+  for (const content of ["Any news?", "What does this attachment say?", "I hear the audio is broken", "Did my voice message arrive?",
+    "Fix the voice settings", "What did they say in the audio?", "Summarize the voice message I sent", "Talk to the build agent",
+    "> Reply in a voice note\nIs this quote right?", 'It says "reply in your voice" here', "Read the file in your audio folder"]) {
+    assert.notEqual(allowed(content), true, content);
+  }
+  for (const content of ["Do not use voice; reply in text", "Don’t answer out loud", "Say it in your voice. Actually, text only"]) {
+    assert.equal(allowed(content), false, content);
+  }
+  assert.equal(allowed("No audio please", 8192), false);
   assert.deepEqual(voiceRequest({ ...event, flags: 8192 }), { note: true, allowed: true });
 
   const prompts: string[] = [], finals: (Final | undefined)[] = [];

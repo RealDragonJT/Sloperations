@@ -123,20 +123,26 @@ test("a steer refused while the turn starts is retried without changing order", 
 test("one voice request allows speech only for the turn that answers it", async () => {
   const { host, turns } = setup();
   const spoken: [string, boolean][] = [];
-  const dm = async (id: string, voice: boolean) =>
+  const dm = async (id: string, voice?: boolean) =>
     (await turns.submit("chat", id, id, false, voice, async (text, allowed) => { spoken.push([text, allowed]); })).done;
-  const all = [dm("a", false), dm("b", true), dm("c", true)];
+  const all = [dm("a"), dm("b", true), dm("c", true)];
   await until(() => host.steers.length === 2);
   host.items.find(i => i.messageId === "m:b")!.read = true;
   host.finish("a and b");
   await until(() => spoken.length === 1);
   host.finish("c");
   await Promise.all(all);
-  const last = dm("d", false);
+  const last = dm("d");
   await until(() => !!host.current);
   host.finish("d");
   await last;
-  assert.deepEqual(spoken, [["a and b", true], ["c", true], ["d", false]]);
+  // A follow-up that refuses speech applies to the whole reply.
+  const refused = [dm("e", true), dm("f", false), dm("g", true)];
+  await until(() => host.steers.length === 4);
+  host.read();
+  host.finish("e to g");
+  await Promise.all(refused);
+  assert.deepEqual(spoken, [["a and b", true], ["c", true], ["d", false], ["e to g", false]]);
 });
 
 test("a follow-up that misses the turn keeps its own reply", async () => {

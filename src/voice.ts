@@ -28,11 +28,28 @@ const unspoken = new RegExp([
 
 const isVoiceNote = (event: Message) => ((event.flags ?? 0) & 8192) !== 0;
 
-// Only the owner's own message can allow a spoken reply, never a file, a quote or the model.
+const please = String.raw`^(?:(?:hey|hi|ok|okay|yes|yeah|sure|please|just|now|then|and|so|also|but|actually|astra|can you|could you|will you|would you|can u|i want you to|i'd like you to|i would like you to|you can|go ahead and|try to)[\s,]+)*`;
+const aloud = String.raw`(?:\baloud\b|\bout loud\b|\bby voice\b|\b(?:with|in|using|as|via|use) (?:an? |your )?(?:own |actual |real )?(?:voice|audio|speech)\b(?! ?(?:file|setting|sample|profile|config|clip|track|folder|call|channel|feature|code|library|request))|\b(?:a|your) (?:quick |short )?(?:voice|audio) (?:note|message|memo|reply)\b)`;
+const requests = new RegExp([
+  please + String.raw`(?:reply|answer|respond|tell|say|read|explain|describe|summari[sz]e|send|give|leave|record|do|use|talk|speak)\b.{0,80}?` + aloud,
+  please + String.raw`(?:use|with|in) your (?:own )?voice\b`,
+  please + String.raw`(?:speak|talk|sing) (?:to|for) me\b`,
+  please + String.raw`(?:let me|can i|could i|may i|i want to|i wanna|i'd like to|i would like to) hear (?:you|your voice|it from you)\b`,
+].join("|"), "i");
+const refusal = /(?:\b(?:no|not|never|without|stop|avoid|skip|disable|instead of|rather than)\b|n't\b).{0,40}\b(?:voice|audio|aloud|out loud|speak(?:ing)?|speech)\b|\b(?:text only|only text|just text|(?:in|as|by|via|with) (?:plain )?text|in writing)\b/i;
+
+// true: the owner asked for speech. false: the owner refused it. undefined: neither.
+// Only the owner's own words count, never a file, a quote or the model. When unsure, stay with text.
 export function voiceRequest(event: Message) {
+  const own = event.content.replaceAll("’", "'").replace(/^\s*>.*$/gm, "\n").replace(/```[^]*?(?:```|$)|`[^`]*`|"[^"]*"|“[^”]*”/g, " … ");
   const note = isVoiceNote(event);
-  return { note, allowed: note ||
-    /\b(?:voice|speak|spoken|aloud|out loud|say|hear|talk|audio|narrate|sing|pronounce)\b/i.test(event.content) };
+  const asked = own.split(/[.!?;\n]+/).some(sentence => requests.test(sentence.trim()));
+  return { note, allowed: refusal.test(own) ? false : note || asked || undefined };
+}
+
+// One reply covers every DM in its turn. A refusal in any of them wins.
+export function eitherVoice(a: boolean | undefined, b: boolean | undefined) {
+  return a === false || b === false ? false : a || b;
 }
 
 export class VoiceError extends Error {
