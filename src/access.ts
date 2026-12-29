@@ -3,6 +3,7 @@ import { ApplicationCommandOptionType as Option, ApplicationIntegrationType, Int
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { GuildChat } from "./guild.js";
+import { transaction } from "./handoffs.js";
 
 // Extra trust the owner gives one person in one server, or another bot for wake only. It never carries the owner's authority.
 export type Scope = "wake" | "media";
@@ -12,6 +13,7 @@ export const accessTable = `
   CREATE TABLE IF NOT EXISTS guild_access (
     guild TEXT NOT NULL, user TEXT NOT NULL, scope TEXT NOT NULL, PRIMARY KEY (guild, user, scope)
   );
+  CREATE TABLE IF NOT EXISTS guild_revokes (guild TEXT NOT NULL, user TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (guild, user));
 `;
 
 // Server chat is available, and the owner turned it on for this server.
@@ -25,9 +27,17 @@ export function allowed(db: DatabaseSync, guild: string, user: string, scope: Sc
     .get(guild, user, user, scope);
 }
 
+// Losing media also cancels files queued or being prepared for that person, in the same step, so
+// neither a crash nor a new grant brings them back. A queued reply keeps its words.
 export function setAccess(db: DatabaseSync, guild: string, user: string, scope: Scope, on: boolean) {
-  return db.prepare(on ? "INSERT OR IGNORE INTO guild_access VALUES (?,?,?)"
-    : "DELETE FROM guild_access WHERE guild=? AND user=? AND scope=?").run(guild, user, scope).changes > 0;
+  return transaction(db, () => {
+    if (!on && scope === "media") {
+      db.prepare("INSERT OR REPLACE INTO guild_revokes VALUES (?,?,?)").run(guild, user, Date.now());
+      db.prepare("UPDATE guild_uploads SET count=0 WHERE user=? AND id IN (SELECT id FROM guild_outbox WHERE guild=?)").run(user, guild);
+    }
+    return db.prepare(on ? "INSERT OR IGNORE INTO guild_access VALUES (?,?,?)"
+      : "DELETE FROM guild_access WHERE guild=? AND user=? AND scope=?").run(guild, user, scope).changes > 0;
+  });
 }
 
 const target = [

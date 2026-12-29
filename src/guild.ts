@@ -97,6 +97,9 @@ function recipient(db: DatabaseSync, message: string, guild: string) {
   const row = db.prepare("SELECT asker FROM guild_askers WHERE message=?").get(message);
   if (!row) return;
   const { id, kind } = JSON.parse(String(row.asker)) as Line["from"];
+  // A new grant doesn't cover messages from before a revoke.
+  if (db.prepare("SELECT 1 FROM guild_revokes JOIN guild_messages USING(guild) WHERE user=? AND message=? AND guild_messages.at<=guild_revokes.at")
+    .get(id, message)) return;
   return (kind === "owner" || kind === "person") && allowed(db, guild, id, "media") ? { user: id } : undefined;
 }
 
@@ -266,13 +269,10 @@ export class GuildChat {
     }
   }
 
-  // Call when someone loses media access. Drops their waiting files and any still queued for them,
-  // for good. The messages stay, and queued words are still posted.
+  // Call after setAccess() takes media away. Drops that person's waiting files and stops downloads and
+  // uploads in progress. Their messages stay, and queued words are still posted.
   dropFiles(guild: string, user: string) {
-    for (const { id } of this.db.prepare("SELECT id FROM guild_uploads JOIN guild_outbox USING(id) WHERE guild=? AND user=?").all(guild, user)) {
-      this.db.prepare("UPDATE guild_uploads SET count=0 WHERE id=?").run(id!);
-      this.options.attachments?.discard(job(id));
-    }
+    for (const { id } of this.db.prepare("SELECT id FROM guild_uploads WHERE count=0").all()) this.options.attachments?.discard(job(id));
     // discord.js can also hold an upload back for a rate limit. Stop that one too.
     if (this.sending?.guild === guild && this.sending.user === user) this.sending.abort.abort();
     for (const [channel, room] of this.rooms) {
@@ -425,6 +425,8 @@ export class GuildChat {
         try { await this.act(row, live, this.sending.abort.signal); break; }
         catch (error) {
           if (!live()) break; // Cancelled on purpose. The same action may be queued anew.
+          // Only a media revoke stops a live post. Its words still need their try, without the files.
+          if (this.sending.abort.signal.aborted) { attempt--; continue; }
           const status = Number((error as { status?: number }).status);
           if (attempt === 2 || (status >= 400 && status < 500 && status !== 408)) {
             // Never include the error or the text. Either could repeat a message.

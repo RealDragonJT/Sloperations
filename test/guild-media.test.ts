@@ -276,12 +276,14 @@ test("during a server turn files answer only trusted people in that channel, whi
   const s = await setup(t);
   const other = event(owner, "elsewhere", { channel_id: thread });
   setAccess(s.db, server, guest.id, "wake", true);
-  const stranger = ask(guest), trusted = ask(artist), copycat = event(artist, "look", { webhook_id: "1" });
+  const friend = { id: "930000000000000004", username: "friend" };
+  const stranger = ask(guest), revoked = ask(artist), trusted = ask(friend), copycat = event(artist, "look", { webhook_id: "1" });
   trust(s.db);
+  for (const scope of ["wake", "media"] as const) setAccess(s.db, server, friend.id, scope, true);
   await s.chat.receive(other);
   await until(() => s.prompts.length === 1);
   await s.end();
-  for (const e of [stranger, trusted, copycat]) await s.chat.receive(e);
+  for (const e of [stranger, revoked, trusted, copycat]) await s.chat.receive(e);
   await until(() => s.prompts.length === 2);
   s.stage("drawing.png", await png());
   const reply = (id: string) => s.call("guild_reply", { message: id, files: ["drawing.png"] });
@@ -290,8 +292,9 @@ test("during a server turn files answer only trusted people in that channel, whi
     assert.match((await s.call(name, { message: other.id, ...args })).reason, /Unknown message in this channel/, "plain replies and reactions too");
   }
   setAccess(s.db, server, artist.id, "media", false);
-  assert.equal((await reply(trusted.id)).status, "refused");
+  assert.equal((await reply(revoked.id)).status, "refused");
   trust(s.db);
+  assert.equal((await reply(revoked.id)).status, "refused", "a new grant needs a new message");
   assert.equal((await reply(trusted.id)).status, "queued");
   assert.equal((await s.call("guild_reply", { message: stranger.id, text: "Words are fine" })).status, "queued");
   await s.end();
@@ -581,7 +584,7 @@ test("a message pushed out of a busy channel takes its files with it", async t =
   assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM media.files WHERE expires>0").get()!.n, 0);
 });
 
-test("a revoke stops an upload discord.js is holding for a rate limit, and posts the words", async t => {
+for (const failures of [0, 2]) test("a revoke stops an upload held for a rate limit after " + failures + " failures, and posts the words", async t => {
   const s = await setup(t);
   trust(s.db);
   const e = ask(artist);
@@ -595,19 +598,20 @@ test("a revoke stops an upload discord.js is holding for a rate limit, and posts
     init.signal?.throwIfAborted();
     if (init.method === "PUT") return Response.json([]);
     kinds.push(init.body instanceof FormData ? "files" : "text");
-    return kinds.length === 1 ? new Response(JSON.stringify({ retry_after: 0.3, global: false }), { status: 429,
+    if (kinds.length <= failures) return new Response("{}", { status: 502, headers: { "content-type": "application/json" } });
+    return kinds.length === failures + 1 ? new Response(JSON.stringify({ retry_after: 0.3, global: false }), { status: 429,
       headers: { "retry-after": "0.3", "content-type": "application/json" } }) : Response.json({ id: "960000000000000900" });
   }) as never }).setToken("synthetic");
   const chat = new GuildChat(s.db, rest, { owner: owner.id, bot: self.id, pace: 5, turn: async () => ({}), ended: async () => false,
     notify: async () => {}, report: () => {}, attachments: s.files });
   assert.equal(queuePost(s.db, e.id, "reply", "Here", { files: { ...draft, turn: turnKey(s.db) } }).status, "queued");
-  await until(() => kinds.length === 1);
+  await until(() => kinds.length === failures + 1);
   setAccess(s.db, server, artist.id, "media", false);
   chat.dropFiles(server, artist.id);
-  await until(() => kinds.length === 2);
+  await until(() => kinds.length === failures + 2);
   await sleep(50);
   await chat.close();
-  assert.deepEqual(kinds, ["files", "text"]);
+  assert.deepEqual(kinds, [...Array(failures + 1).fill("files"), "text"]);
 });
 
 test("restoring media access brings no pending file back", async t => {
@@ -639,11 +643,21 @@ test("restoring media access brings no pending file back", async t => {
   await sleep(40);
   assert.deepEqual([s.cdn.urls.length, live()], [2, 0]);
   assert.deepEqual(s.lines().map((l: { attachments?: object[] }) => l.attachments), [undefined, undefined]);
-  // Queued to be posted.
+  // Being prepared for a reply.
   s.stage("drawing.png", await png("blue"));
   const draft = await s.files.prepare(["drawing.png"], "Here", true);
-  assert.equal(queuePost(s.db, e.id, "reply", "Here", { files: { ...draft, turn: turnKey(s.db) } }).status, "queued");
+  const queue = (message: string) => queuePost(s.db, message, "reply", "Here", { files: { ...draft, turn: turnKey(s.db) } }).status;
   cycle();
+  assert.equal(queue(e.id), "refused");
+  // Queued to be posted. The bridge stops right after the revoke is saved.
+  await s.end();
+  await sleep(2);
+  const later = ask(artist);
+  await s.chat.receive(later);
+  await until(() => s.prompts.length === 2);
+  assert.equal(queue(later.id), "queued");
+  setAccess(s.db, server, artist.id, "media", false);
+  setAccess(s.db, server, artist.id, "media", true);
   await until(() => s.posts.length === 1);
   assert.equal(s.posts[0]!.files, undefined);
   assert.match(s.posts[0]!.body.content, /^Here/);
