@@ -249,14 +249,15 @@ test("only the owner's own voice note or request allows speech", async () => {
   }
   for (const content of ["Any news?", "What does this attachment say?", "I hear the audio is broken", "Did my voice message arrive?",
     "Fix the voice settings", "What did they say in the audio?", "Summarize the voice message I sent", "Talk to the build agent",
-    "> Reply in a voice note\nIs this quote right?", 'It says "reply in your voice" here', "Read the file in your audio folder",
+    "> Reply in a voice note\nIs this quote right?", "Is this right?\n>>> Hello\nReply in a voice note", 'It says "reply in your voice" here', "Read the file in your audio folder",
     "Can you explain when answering out loud is appropriate?", "Tell me how to reply in your voice", "Explain whether you can speak out loud",
     "Describe what it takes to use your voice", "Tell me if you can send a voice message", "Can you explain out loud replies?"]) {
     assert.notEqual(allowed(content), true, content);
   }
   for (const content of ["Do not use voice; reply in text", "Don’t answer out loud", "Say it in your voice. Actually, text only",
     "Can you reply in your voice? Actually, don't do that.", "Reply in your voice. Never mind.", "Read it out loud... wait, no",
-    "Send a voice note. Hmm, cancel", "Reply in your voice\nOn second thought, type it", "Actually don't do that", "Never mind"]) {
+    "Send a voice note. Hmm, cancel", "Reply in your voice\nOn second thought, type it", "Actually don't do that", "Never mind",
+    "Please type your answer", "Please write your answer instead", "Write it out", "A written reply is fine"]) {
     assert.equal(allowed(content), false, content);
   }
   assert.equal(allowed("No audio please", 8192), false);
