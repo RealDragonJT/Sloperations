@@ -136,7 +136,7 @@ The coordinator can take part in Discord servers from the same conversation it u
 
 - Server messages arrive in turns marked `[Server chat · not an owner DM]`, containing only messages the coordinator hasn't seen. They wait until the conversation is idle and has no open question. Messages that arrive close together share a turn.
 - The final text of a server turn is dropped. Only `guild_reply` and `guild_react` post anything, each tied to the ID of a received message. `no_reply` ends the turn. Pings are disabled, and text that looks like a secret is refused.
-- `guild_edit` and `guild_delete` work only on replies the coordinator posted with `guild_reply`, listed by `guild_posts`. The bridge fetches the message first and checks its author and channel.
+- `guild_edit` and `guild_delete` work only on replies the coordinator posted with `guild_reply`, listed by `guild_posts`. During a server turn they see only that turn's channel. An owner DM can correct a reply in any server that is on. The bridge fetches the message first and checks its author and channel.
 - **One conversation holds both private and server context.** The bridge controls where each post goes. What a post says depends on the coordinator's judgment, and it keeps its usual tools during a server turn. Use this only in servers whose members you'd trust near that conversation.
 - Between the idle check and the send, another T3 client could open a question. T3 would then take the server message as its answer. The gap is brief, but it exists.
 

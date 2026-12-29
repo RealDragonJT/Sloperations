@@ -44,7 +44,7 @@ function setup(t: TestContext, options: { decide?: Decide } = {}) {
 
   // One T3 conversation. Runs happen one at a time, in order.
   const runs: Run[] = [];
-  const host = { pending: 0 };
+  const host = { pending: 0, lose: false };
   const start = () => {
     if (!runs.some(r => r.status === "running")) {
       const queued = runs.find(r => r.status === "queued");
@@ -73,6 +73,7 @@ function setup(t: TestContext, options: { decide?: Decide } = {}) {
     model: "m", compact: true, eventsReady: () => true, turns }, async (args, input) => {
     assert.deepEqual(args, ["thread", "send", "chat", "-", "--wait", "--json"], "always the one shared conversation");
     const run = add(input!);
+    if (host.lose) throw new Error("Lost contact");
     await until(() => run.status === "completed");
     return JSON.stringify({ threadId: "chat", status: "completed", reply: run.reply });
   });
@@ -97,7 +98,7 @@ function setup(t: TestContext, options: { decide?: Decide } = {}) {
     return message;
   };
   const create = (store = db) => new GuildChat(store, Object.fromEntries(["get", "post", "put", "patch", "delete"].map(m => [m, request(m)])) as never, { owner: owner.id, bot: astra.id,
-    turn: compose => coordinator.serverTurn(compose), notify: async text => { notices.push(text); },
+    turn: compose => coordinator.serverTurn(compose), idle: () => coordinator.idle(), notify: async text => { notices.push(text); },
     report: text => { reports.push(text); }, decide: options.decide, pace: 5 });
   const chat = create();
   const closers: (() => Promise<unknown>)[] = [];
@@ -297,7 +298,7 @@ test("Astra can edit or delete only its own server replies", async t => {
   for (const id of [chatter.id, ask.id, dm, "960000000000000999"]) {
     for (const action of ["edit", "delete"] as const) {
       const outcome = queuePost(s.db, id, action, action === "edit" ? "x" : null);
-      assert.deepEqual(outcome, { status: "refused", reason: "Not one of your server messages, or server chat is off." });
+      assert.deepEqual(outcome, { status: "refused", reason: "Not one of your messages in this channel, or server chat is off." });
     }
   }
   // Even a wrong record can't reach another author, a webhook or another channel.
@@ -333,4 +334,61 @@ test("turning server chat off cancels a pending edit or deletion", async t => {
   await sleep(40);
   assert.equal(s.calls.length, 1);
   assert.ok(s.posted.has(id));
+});
+
+test("a server turn can only list, edit or delete replies in its own channel", async t => {
+  const s = setup(t);
+  await s.on();
+  const elsewhere = "910000000000000002", otherServer = "900000000000000002";
+  await s.chat.receive(event(owner, "!guild on", { guild_id: otherServer }));
+  // Three real, tracked replies, all in enabled servers.
+  const asks = [mention("a"), event(guest, "b", { mentions: [astra], channel_id: elsewhere }),
+    event(guest, "c", { mentions: [astra], channel_id: "910000000000000003", guild_id: otherServer })];
+  const ids: string[] = [];
+  for (const ask of asks) {
+    await s.chat.receive(ask);
+    await until(() => s.runs.at(-1)?.status === "running");
+    queuePost(s.db, ask.id, "reply", "hello");
+    await until(() => s.posted.size === ids.length + 1);
+    ids.push([...s.posted.keys()].at(-1)!);
+    const run = s.runs.at(-1)!;
+    assert.deepEqual(recentPosts(s.db).map(p => p.message), [ids.at(-1)], "only this turn's channel is listed");
+    s.finish(run, "");
+    await until(() => recentPosts(s.db).length === ids.length);
+  }
+
+  const refused = { status: "refused", reason: "Not one of your messages in this channel, or server chat is off." };
+  const check = (allowed: string) => {
+    const before = s.db.prepare("SELECT COUNT(*) AS n FROM guild_outbox").get()!.n;
+    for (const id of ids.filter(i => i !== allowed)) {
+      assert.deepEqual(queuePost(s.db, id, "edit", "x"), refused);
+      assert.deepEqual(queuePost(s.db, id, "delete"), refused);
+    }
+    assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM guild_outbox").get()!.n, before);
+    assert.deepEqual(recentPosts(s.db).map(p => p.message), [allowed]);
+  };
+  // The bridge loses track of this run. The limit has to hold until it ends.
+  s.host.lose = true;
+  await s.chat.receive(mention("again"));
+  await until(() => s.reports.length === 1);
+  await sleep(60);
+  check(ids[0]!);
+  const second = s.create(s.db);
+  await sleep(60);
+  check(ids[0]!);
+  assert.equal(queuePost(s.db, ids[0]!, "edit", "fixed").status, "queued");
+  s.finish(s.runs.at(-1)!, "");
+  await until(() => recentPosts(s.db).length === 3);
+  await second.close();
+
+  // An owner DM isn't tied to a channel.
+  const private_ = s.dm("fix the other one");
+  await until(() => s.runs.at(-1)!.prompt.startsWith("[Owner DM"));
+  assert.equal(queuePost(s.db, ids[1]!, "edit", "fixed").status, "queued");
+  assert.equal(queuePost(s.db, ids[2]!, "delete").status, "queued");
+  s.finish(s.runs.at(-1)!, "Done");
+  await private_;
+  await until(() => s.calls.some(c => c.method === "delete"));
+  assert.ok(s.calls.some(c => c.method === "patch" && c.path === "/channels/" + elsewhere + "/messages/" + ids[1]));
+  assert.deepEqual(s.replies, ["Done"]);
 });

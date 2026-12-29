@@ -172,19 +172,25 @@ export class Coordinator {
   // Server chat shares this conversation but never the reply path. What the run
   // says at the end is dropped. T3 would take a message sent during an open
   // question as its answer, so wait until the conversation is idle.
-  async serverTurn(compose: () => string | undefined): Promise<"done" | "busy"> {
-    const { turns, eventsReady } = this.config;
-    const thread = this.threadId();
-    if (!turns || !thread || !eventsReady()) return "busy";
+  // "open" means the run may still be going.
+  async serverTurn(compose: () => string | undefined): Promise<"done" | "busy" | "open"> {
+    if (!await this.idle()) return "busy";
+    const prompt = compose();
+    if (!prompt) return "done";
+    const result = JSON.parse(await this.run(["thread", "send", this.threadId()!, "-", "--wait", "--json"], prompt));
+    return result?.status === "completed" ? "done" : "open";
+  }
+
+  idle() {
     const idle = this.queue.then(async () => {
+      const { turns, eventsReady } = this.config;
+      const thread = this.threadId();
+      if (!turns || !thread || !eventsReady()) return false;
       const state = await turns.check(thread);
       return !turns.active && !state.active && state.pending === 0;
     }).catch(() => false);
     this.queue = idle.then(() => {});
-    if (!await idle) return "busy";
-    const prompt = compose();
-    if (prompt) await this.run(["thread", "send", thread, "-", "--wait", "--json"], prompt);
-    return "done";
+    return idle;
   }
 
   // The owner may have written this before seeing a reply or question that

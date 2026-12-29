@@ -28,7 +28,8 @@ type Options = {
   owner: string;
   bot: string;
   // Adds one turn to Astra's conversation. Composes only once the turn can start.
-  turn: (compose: () => string | undefined) => Promise<"done" | "busy">;
+  turn: (compose: () => string | undefined) => Promise<"done" | "busy" | "open">;
+  idle: () => Promise<boolean>;
   notify: (text: string) => Promise<void>;
   report: (reason: string) => void;
   decide?: Decide;
@@ -51,11 +52,16 @@ export const guildTables = `
   CREATE TABLE IF NOT EXISTS guild_posts (
     message TEXT PRIMARY KEY, guild TEXT NOT NULL, channel TEXT NOT NULL, answered TEXT NOT NULL, at INTEGER NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS guild_turn (id INTEGER PRIMARY KEY, guild TEXT NOT NULL, channel TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS guild_outbox (
     id TEXT PRIMARY KEY, guild TEXT NOT NULL, channel TEXT NOT NULL, message TEXT NOT NULL,
     action TEXT NOT NULL, value TEXT, sent INTEGER
   );
 `;
+
+// A server turn sees and changes only its own channel. Owner DMs have no such row.
+const inScope = `enabled=1 AND NOT EXISTS (SELECT 1 FROM guild_turn AS turn
+  WHERE turn.guild<>guild_posts.guild OR turn.channel<>guild_posts.channel)`;
 
 type Action = "reply" | "react" | "edit" | "delete";
 
@@ -72,9 +78,9 @@ export function queuePost(db: DatabaseSync, message: string, action: Action, val
   return transaction(db, () => {
     const own = action === "edit" || action === "delete";
     const target = db.prepare(`SELECT guild,channel FROM ${own ? "guild_posts" : "guild_messages"}
-      JOIN guilds USING(guild) WHERE message=? AND enabled=1`).get(message);
+      JOIN guilds USING(guild) WHERE message=? AND ${own ? inScope : "enabled=1"}`).get(message);
     if (!target) {
-      return { status: "refused", reason: own ? "Not one of your server messages, or server chat is off."
+      return { status: "refused", reason: own ? "Not one of your messages in this channel, or server chat is off."
         : "Unknown message, or server chat is off." };
     }
     // An edit can be repeated. Everything else happens once per message.
@@ -87,7 +93,7 @@ export function queuePost(db: DatabaseSync, message: string, action: Action, val
 
 export function recentPosts(db: DatabaseSync) {
   return db.prepare(`SELECT message,channel,answered FROM guild_posts JOIN guilds USING(guild)
-    WHERE enabled=1 ORDER BY at DESC LIMIT 10`).all();
+    WHERE ${inScope} ORDER BY at DESC LIMIT 10`).all();
 }
 
 type Row = { id: string; guild: string; channel: string; message: string; action: Action; value: string | null };
@@ -103,6 +109,8 @@ export class GuildChat {
   constructor(private db: DatabaseSync, private rest: Pick<REST, "get" | "post" | "put" | "patch" | "delete">, private options: Options) {
     this.pace = options.pace ?? 1000;
     this.poll = setInterval(() => { void this.flush(); }, this.pace);
+    // A server turn from before a restart may still be running.
+    if (db.prepare("SELECT 1 FROM guild_turn").get()) this.work = this.release();
   }
 
   enabled(guild: string) {
@@ -154,7 +162,7 @@ export class GuildChat {
     room.timer ??= setTimeout(() => {
       room.timer = undefined;
       this.work = this.work.then(() => this.visit(channel, room))
-        .catch(() => this.options.report("Server chat turn failed. Not retried."));
+        .catch(() => this.options.report("Server chat turn failed"));
     }, ms);
   }
 
@@ -170,10 +178,28 @@ export class GuildChat {
     const outcome = await this.options.turn(() => {
       if (!current()) return;
       room.wake = false;
+      this.db.prepare("INSERT OR REPLACE INTO guild_turn VALUES (1,?,?)").run(room.guild, channel);
       // Only what Astra hasn't seen. The conversation already holds the rest.
       return guidance + JSON.stringify({ server: room.guild, channel, you: this.options.bot, messages: room.lines.splice(0) });
+    }).catch(() => {
+      this.options.report("Server chat turn failed. Not retried.");
+      return "open" as const;
     });
+    if (outcome === "done") this.unbind();
+    if (outcome === "open") await this.release();
     if (outcome === "busy" && current()) this.schedule(channel, room, this.pace * 5);
+  }
+
+  private unbind() {
+    if (!this.stopping) this.db.prepare("DELETE FROM guild_turn").run();
+  }
+
+  // Keep the channel limit until the run has certainly ended.
+  private async release() {
+    while (!this.stopping) {
+      if (await this.options.idle()) return this.unbind();
+      await sleep(this.pace * 5);
+    }
   }
 
   flush() {

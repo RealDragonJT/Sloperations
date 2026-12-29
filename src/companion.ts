@@ -83,7 +83,7 @@ export function companion(db: DatabaseSync, files?: Attachments) {
       inputSchema: { message, emoji: z.string().min(1).max(40) },
     }, ({ message, emoji }) => result(queuePost(db, message, "react", emoji)));
     server.registerTool("guild_posts", {
-      description: "List IDs of your own recent server chat replies and the message each one answered.", inputSchema: {},
+      description: "List IDs of your own recent server chat replies and the message each one answered. During a server turn, only that channel's.", inputSchema: {},
     }, () => result(recentPosts(db)));
     server.registerTool("guild_edit", {
       description: "Replace the text of one of your own server chat replies. Use its ID from guild_posts. Never include private material.",
