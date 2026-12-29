@@ -17,6 +17,7 @@ export type Discord = {
 export type Message = {
   attachments?: Attachment[];
   type: number;
+  flags?: number;
   channel_id: string;
   guild_id?: string;
   webhook_id?: string;
@@ -33,6 +34,14 @@ export function attached(event: Message): Attachment[] {
   if (ref?.type !== 1 || !Array.isArray(event.message_snapshots)) return own;
   return own.concat(event.message_snapshots.flatMap(s => Array.isArray(s?.message?.attachments) ? s.message.attachments : [])
     .map(a => ({ ...a, origin: String(ref.channel_id) })));
+}
+
+// Discord sets this flag on a note recorded in its app. An uploaded file has no flag, and a
+// forward keeps the original's flag in its snapshot. Names and message text prove nothing.
+export function voiceNote(event: Message) {
+  const files = Array.isArray(event.attachments) ? event.attachments : [];
+  return !!((event.flags ?? 0) & 8192) && (event.message_reference?.type ?? 0) === 0 && !event.message_snapshots?.length &&
+    !event.content && files.length === 1 && /^audio\//i.test(String(files[0]?.content_type ?? ""));
 }
 
 export function ownerReply(owner: Owner, event: Message) {
