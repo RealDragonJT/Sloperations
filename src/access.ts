@@ -60,7 +60,7 @@ export async function removeCommands(file: string, rest: Pick<REST, "put">, bot:
   if (results.some(r => r.status === "rejected")) throw new Error("Commands not removed");
 }
 
-type Context = { db?: DatabaseSync; chat?: Pick<GuildChat, "enabled" | "dropRevoked" | "recheck">; owner: string; bot: string };
+type Context = { db?: DatabaseSync; chat?: Pick<GuildChat, "enabled" | "dropRevoked" | "dropFiles">; owner: string; bot: string };
 
 export async function onCommand(event: ChatInputCommandInteraction, { db, chat, owner, bot }: Context) {
   const guild = event.guildId, user = event.user;
@@ -92,7 +92,7 @@ export async function onCommand(event: ChatInputCommandInteraction, { db, chat, 
   if (action === "grant" && who.bot && scope !== "wake") return say("Bots can only have wake access.");
   const changed = setAccess(db, guild, who.id, scope, action === "grant");
   if (action === "revoke" && scope === "wake") chat.dropRevoked(guild, who.id);
-  if (action === "revoke" && scope === "media") chat.recheck();
+  if (action === "revoke" && scope === "media") chat.dropFiles(guild, who.id);
   return say("<@" + who.id + "> " + (action === "grant" ? changed ? "can now " : "can already "
     : changed ? "can no longer " : "already couldn't ") + scopes[scope] + " in this server.");
 }

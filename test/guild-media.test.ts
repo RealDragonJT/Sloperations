@@ -603,11 +603,74 @@ test("a revoke stops an upload discord.js is holding for a rate limit, and posts
   assert.equal(queuePost(s.db, e.id, "reply", "Here", { files: { ...draft, turn: turnKey(s.db) } }).status, "queued");
   await until(() => kinds.length === 1);
   setAccess(s.db, server, artist.id, "media", false);
-  chat.recheck();
+  chat.dropFiles(server, artist.id);
   await until(() => kinds.length === 2);
   await sleep(50);
   await chat.close();
   assert.deepEqual(kinds, ["files", "text"]);
+});
+
+test("restoring media access brings no pending file back", async t => {
+  const s = await setup(t);
+  trust(s.db);
+  const cycle = () => {
+    setAccess(s.db, server, artist.id, "media", false);
+    s.chat.dropFiles(server, artist.id);
+    setAccess(s.db, server, artist.id, "media", true);
+  };
+  const live = () => s.db.prepare("SELECT COUNT(*) AS n FROM media.files WHERE expires>0").get()!.n;
+  // Downloaded and waiting for a turn.
+  s.turn.busy = true;
+  await s.chat.receive(ask(artist, { attachments: [file(lobby)] }));
+  await until(() => live() === 1);
+  await sleep(30);
+  cycle();
+  assert.equal(live(), 0);
+  // Still downloading, with another file to go.
+  let go = () => {};
+  s.cdn.gate = new Promise(done => { go = done; });
+  const e = ask(artist, { attachments: [file(lobby), file(lobby)] });
+  await s.chat.receive(e);
+  await until(() => s.cdn.urls.length === 2);
+  cycle();
+  s.turn.busy = false;
+  await until(() => s.prompts.length === 1);
+  go();
+  await sleep(40);
+  assert.deepEqual([s.cdn.urls.length, live()], [2, 0]);
+  assert.deepEqual(s.lines().map((l: { attachments?: object[] }) => l.attachments), [undefined, undefined]);
+  // Queued to be posted.
+  s.stage("drawing.png", await png("blue"));
+  const draft = await s.files.prepare(["drawing.png"], "Here", true);
+  assert.equal(queuePost(s.db, e.id, "reply", "Here", { files: { ...draft, turn: turnKey(s.db) } }).status, "queued");
+  cycle();
+  await until(() => s.posts.length === 1);
+  assert.equal(s.posts[0]!.files, undefined);
+  assert.match(s.posts[0]!.body.content, /^Here/);
+});
+
+test("a new reply never carries the files of a cancelled one", async t => {
+  for (const names of [undefined, ["new.png"]]) {
+    const s = await setup(t);
+    const e = ask(owner);
+    await s.chat.receive(e);
+    await until(() => s.prompts.length === 1);
+    await s.end();
+    await s.chat.close();
+    s.stage("old.png", await png("red"));
+    s.stage("new.png", await png("blue"));
+    const old = await s.files.prepare(["old.png"], "", true);
+    assert.equal(queuePost(s.db, e.id, "reply", "old", { files: { ...old, turn: turnKey(s.db) } }).status, "queued");
+    s.db.exec("DELETE FROM guild_outbox WHERE sent IS NULL"); // As a restart without server chat does.
+    assert.equal((await s.call("guild_reply", { message: e.id, text: "new", ...(names ? { files: names } : {}) })).status, "queued");
+    const sent: (Upload[] | undefined)[] = [];
+    const rest = { put: async () => ({}), post: async (_: string, body: { files?: Upload[] }) => { sent.push(body.files); return { id: "960000000000000901" }; } };
+    const chat = new GuildChat(s.db, rest as never, { owner: owner.id, bot: self.id, pace: 5, turn: async () => ({}), ended: async () => true,
+      notify: async () => {}, report: () => {}, attachments: s.files });
+    await until(() => sent.length === 1);
+    await chat.close();
+    assert.deepEqual(sent[0]?.map(f => f.name), names);
+  }
 });
 
 test("originals received before an upgrade stay refused after they expire", async t => {

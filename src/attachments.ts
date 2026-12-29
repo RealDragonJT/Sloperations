@@ -414,6 +414,7 @@ export class Attachments {
           .run(randomUUID(), draft, file.name, file.contentType, file.data, Date.now() + day);
       }
       return { discard, count: names.length, attach: (id: string, now: number) => {
+        if (posting) this.discard(id); // Left over from a cancelled reply.
         if (this.db.prepare("UPDATE media.files SET job=?,expires=? WHERE job=? AND expires>?")
           .run(id, now + day, draft, now).changes !== names.length) throw new Error();
         if (!posting) this.db.prepare("INSERT INTO file_jobs VALUES (?,?,'queued')").run(id, names.length);

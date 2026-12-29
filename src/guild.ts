@@ -134,9 +134,11 @@ export function queuePost(db: DatabaseSync, message: string, action: Action, val
     const id = [message, action, action === "react" ? value : action === "edit" ? randomUUID() : ""].join(":");
     const added = db.prepare("INSERT OR IGNORE INTO guild_outbox VALUES (?,?,?,?,?,?,NULL)")
       .run(id, target.guild!, target.channel!, message, action, value);
+    // A cancelled reply to the same message must not lend this one its files.
+    if (added.changes) db.prepare("DELETE FROM guild_uploads WHERE id=?").run(id);
     if (added.changes && files) {
       files.attach(job(id), Date.now());
-      db.prepare("INSERT OR REPLACE INTO guild_uploads VALUES (?,?,?)").run(id, files.count, to!.user);
+      db.prepare("INSERT INTO guild_uploads VALUES (?,?,?)").run(id, files.count, to!.user);
     }
     return { status: added.changes ? "queued" : "duplicate" };
   });
@@ -264,7 +266,23 @@ export class GuildChat {
     }
   }
 
-  // Ends access to files that came with a waiting message.
+  // Call when someone loses media access. Drops their waiting files and any still queued for them,
+  // for good. The messages stay, and queued words are still posted.
+  dropFiles(guild: string, user: string) {
+    for (const { id } of this.db.prepare("SELECT id FROM guild_uploads JOIN guild_outbox USING(id) WHERE guild=? AND user=?").all(guild, user)) {
+      this.db.prepare("UPDATE guild_uploads SET count=0 WHERE id=?").run(id!);
+      this.options.attachments?.discard(job(id));
+    }
+    // discord.js can also hold an upload back for a rate limit. Stop that one too.
+    if (this.sending?.guild === guild && this.sending.user === user) this.sending.abort.abort();
+    for (const [channel, room] of this.rooms) {
+      if (room.guild !== guild) continue;
+      for (const line of room.lines) if (line.from.id === user) this.withdraw(room, line);
+      this.schedule(channel, room, this.pace); // Others may have been waiting for these files.
+    }
+  }
+
+  // Ends access to files that came with a waiting message, and stops a download in progress.
   private withdraw(room: Room, line: Line) {
     room.loading.delete(line.id);
     this.options.attachments?.expire((line.attachments ?? []).map(file => file.token));
@@ -280,17 +298,17 @@ export class GuildChat {
     const files = [...attached(event), ...(parent && !parent.webhook_id && parent.author.id === event.author.id
       ? attached({ ...parent, channel_id: event.channel_id }) : [])];
     if (!attachments || !files.length || event.author.bot) return; // Bots can have wake access, never media.
-    const live = () => !this.stopping && this.rooms.get(event.channel_id) === room && room.lines.includes(line) &&
-      allowed(this.db, room.guild, event.author.id, "wake") && allowed(this.db, room.guild, event.author.id, "media");
-    if (!live()) return;
     room.loading.add(event.id);
+    const live = () => !this.stopping && this.rooms.get(event.channel_id) === room && room.loading.has(event.id) &&
+      allowed(this.db, room.guild, event.author.id, "wake") && allowed(this.db, room.guild, event.author.id, "media");
+    if (!live()) return void room.loading.delete(event.id);
     const scope = { guild: room.guild, channel: event.channel_id, live, signal: this.closing.signal };
     const intake = await attachments.receive(files, event.channel_id, undefined, scope)
       .catch(() => ({ files: [], note: "", issues: [issue(1, null)] }));
-    room.loading.delete(event.id);
-    const received = intake.files ?? [];
     // Access or the server setting may have changed meanwhile.
-    if (!live()) {
+    const kept = live(), received = intake.files ?? [];
+    room.loading.delete(event.id);
+    if (!kept) {
       attachments.expire(received.map(file => file.token));
     } else {
       if (received.length) {
@@ -322,12 +340,6 @@ export class GuildChat {
       clearTimeout(room.timer);
       this.rooms.delete(channel);
     }
-  }
-
-  // After a revoke. discord.js can also hold an upload back, so stop it here. The words are still posted.
-  recheck() {
-    const { guild, user, abort } = this.sending ?? {};
-    if (guild && user && !allowed(this.db, guild, user, "media")) abort!.abort();
   }
 
   // Messages that arrive close together, or during another turn, share one turn.
