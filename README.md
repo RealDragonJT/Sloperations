@@ -143,7 +143,7 @@ The coordinator can take part in Discord servers from the same conversation it u
 
 #### Server access
 
-`!guild on` also adds two slash commands to that server, and `!guild off` removes them. The bridge sets the bot's complete command list there, so don't register other server commands for the same bot.
+`!guild on` also adds two slash commands to that server, and `!guild off` removes them. So does restarting without server chat. The bridge sets the bot's complete command list there, so don't register other server commands for the same bot.
 
 | Command | Who | What it does |
 | --- | --- | --- |

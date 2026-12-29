@@ -1,6 +1,7 @@
 import { ApplicationCommandOptionType as Option, ApplicationIntegrationType, InteractionContextType, MessageFlags,
-  PermissionFlagsBits, type ChatInputCommandInteraction, type RESTPostAPIChatInputApplicationCommandsJSONBody } from "discord.js";
-import type { DatabaseSync } from "node:sqlite";
+  PermissionFlagsBits, Routes, type REST, type ChatInputCommandInteraction, type RESTPostAPIChatInputApplicationCommandsJSONBody } from "discord.js";
+import { existsSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import type { GuildChat } from "./guild.js";
 import { sensitive } from "./media.js";
 
@@ -49,6 +50,20 @@ export const commands: RESTPostAPIChatInputApplicationCommandsJSONBody[] = [
     { type: Option.Subcommand, name: "list", description: "Show who has access in this server" },
   ] },
 ];
+
+// For a bridge started without server chat, which would otherwise leave old commands visible.
+export async function removeCommands(file: string, rest: Pick<REST, "put">, bot: string) {
+  if (!existsSync(file)) return;
+  const db = new DatabaseSync(file, { readOnly: true });
+  let guilds: string[] = [];
+  try {
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guilds'").get()) {
+      guilds = db.prepare("SELECT guild FROM guilds").all().map(row => String(row.guild));
+    }
+  } finally { db.close(); }
+  const results = await Promise.allSettled(guilds.map(guild => rest.put(Routes.applicationGuildCommands(bot, guild), { body: [] })));
+  if (results.some(r => r.status === "rejected")) throw new Error("Commands not removed");
+}
 
 type Context = { db?: DatabaseSync; chat?: Pick<GuildChat, "enabled" | "summon" | "full" | "offs">; owner: string; bot: string };
 

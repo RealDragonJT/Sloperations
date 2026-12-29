@@ -20,7 +20,7 @@ import { sendPrivate, sendVoice } from "./private-send.js";
 import { elevenLabs, Speaker, voiceSettings } from "./voice.js";
 import { toVoiceNote } from "./video.js";
 import { GuildChat } from "./guild.js";
-import { onCommand } from "./access.js";
+import { onCommand, removeCommands } from "./access.js";
 import { decider } from "./guild-decisions.js";
 
 const log = (message: string) => console.log(message);
@@ -239,6 +239,7 @@ async function start() {
     owner: userId, bot: botId, notify: post, report: log, decide, turn: compose => coordinator.serverTurn(compose),
     ended: (latest, run) => coordinator.serverTurnEnded(latest, run),
   }) : undefined;
+  if (!chat) void removeCommands(file, client.rest, botId).catch(() => log("Server commands not removed. Restart to retry."));
   async function handle(event: Message & { id: string }) {
     if (stopping || !isOwnerDM(owner, event)) return;
     if (store) {

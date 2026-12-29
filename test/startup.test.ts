@@ -37,6 +37,8 @@ async function run(t: TestContext, extra: NodeJS.ProcessEnv, prepare = (_file: s
   const seen = out.split("\n").filter(l => l.startsWith("@")).map(l => JSON.parse(l.slice(1))) as Entry[];
   return { file, code, out, seen, posts: seen.filter(s => s.kind === "rest"), sends: seen.filter(s => s.kind === "cli" && s.args[1] === "send") };
 }
+const profile = { userId: "930000000000000001", dmChannelId: "950000000000000001", project: "test", bot: "920000000000000001" };
+const removed = [["/applications/920000000000000001/guilds/1/commands", []]];
 const dms = "/channels/950000000000000001/messages";
 
 test("the real bridge starts with server chat, keeps DMs separate and stops cleanly", { timeout: 40000 }, async t => {
@@ -66,12 +68,16 @@ test("the real bridge starts with server chat, keeps DMs separate and stops clea
 });
 
 test("without the setting the real bridge ignores servers and requests no extra intents", { timeout: 40000 }, async t => {
-  const { code, out, seen, posts, sends } = await run(t, {});
+  const { code, out, seen, posts, sends } = await run(t, {}, path => {
+    const db = openStore(path, "test", profile, policy({ COORDINATOR_GUILDS: "true" }));
+    db.exec("INSERT INTO guilds VALUES ('1',1)");
+    db.close();
+  });
   assert.equal(code, 0, out);
   assert.equal(seen[0]!.intents, 1 | 1 << 12);
   assert.deepEqual(posts.map(p => [p.path, p.body.content]), [[dms, "PRIVATE answer"]]);
   assert.equal(sends.length, 0);
-  assert.equal(seen.filter(s => s.kind === "commands").length, 0);
+  assert.deepEqual(seen.filter(s => s.kind === "commands").map(s => [s.path, s.body]), removed, "old commands are removed");
 });
 
 test("server chat refuses to start without its required settings", { timeout: 40000 }, async t => {
@@ -82,14 +88,14 @@ test("server chat refuses to start without its required settings", { timeout: 40
 
 test("restarting without coordinator tools also withdraws server chat", { timeout: 40000 }, async t => {
   const message = "940000000000000001";
-  const { code, out, file } = await run(t, { COORDINATOR_TOOLS: "false" }, path => {
-    const db = openStore(path, "test", { userId: "930000000000000001", dmChannelId: "950000000000000001", project: "test",
-      bot: "920000000000000001" }, policy({ COORDINATOR_GUILDS: "true" }));
+  const { code, out, file, seen } = await run(t, { COORDINATOR_TOOLS: "false" }, path => {
+    const db = openStore(path, "test", profile, policy({ COORDINATOR_GUILDS: "true" }));
     db.exec(`INSERT INTO guilds VALUES ('1',1); INSERT INTO guild_messages VALUES ('${message}','1','1',1)`);
     assert.equal(queuePost(db, message, "reply", "unsent").status, "queued");
     db.close();
   });
   assert.equal(code, 0, out);
+  assert.deepEqual(seen.filter(s => s.kind === "commands").map(s => [s.path, s.body]), removed);
   const db = new DatabaseSync(file);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM guild_outbox").get()!.n, 0);
   assert.equal(queuePost(db, message, "react", "👍").status, "refused");

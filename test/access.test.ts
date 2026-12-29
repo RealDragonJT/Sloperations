@@ -288,8 +288,8 @@ test("commands exist only in servers that are on", async t => {
   s.sets.length = 0;
   s.db.prepare("INSERT INTO guilds VALUES (?,1)").run(other);
   const second = s.create();
+  t.after(() => second.close());
   await until(() => s.sets.length === 2);
   assert.deepEqual(s.sets.map(set => [set.path === path, set.names.length]), [[true, 0], [false, 2]]);
-  await second.close();
   assert.ok(commands.every(c => c.contexts?.length === 1 && c.contexts[0] === 0), "never in DMs");
 });
