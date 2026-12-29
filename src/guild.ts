@@ -23,7 +23,7 @@ type Line = {
   from: { id: string; name: string; kind: Kind };
   text: string;
   files?: number;
-  replyTo?: { id: string; from: string; text: string };
+  replyTo?: { id: string; from: string; text?: string };
 };
 type Room = {
   guild: string; lines: Line[]; timer?: NodeJS.Timeout;
@@ -199,21 +199,16 @@ export class GuildChat {
     if (addressed || !event.webhook_id) this.schedule(event.channel_id, room, this.pace * 1.5);
   }
 
-  // Without its row, nothing can quote or answer it either.
   private forget(room: Room, id: string) {
-    this.db.prepare("DELETE FROM guild_messages WHERE message=?").run(id);
     room.lines = room.lines.filter(line => line.id !== id);
     for (const ids of [room.addressed, room.ordinary]) ids.delete(id);
   }
 
-  // Call when someone loses wake access. Forgets their waiting messages to the coordinator, and quotes of them.
+  // Call when someone loses wake access. Forgets their waiting messages to the coordinator.
   dropRevoked(guild: string, user: string) {
     for (const room of this.rooms.values()) {
       if (room.guild !== guild) continue;
-      for (const line of room.lines) {
-        if (line.from.id === user && room.addressed.has(line.id)) this.forget(room, line.id);
-        else if (line.replyTo?.from === user) delete line.replyTo;
-      }
+      for (const { id, from } of room.lines) if (from.id === user && room.addressed.has(id)) this.forget(room, id);
     }
   }
 
@@ -366,16 +361,16 @@ export class GuildChat {
   // The ID and kind come from Discord. Names are only labels and anyone can copy one.
   private line(event: GuildEvent): Line {
     const { id, username, global_name } = event.author;
-    let parent = event.type === 19 ? event.referenced_message : undefined;
-    // Quoting a message to the coordinator that never got in would let it in after all.
-    if (parent && parent.author.id !== this.options.bot && this.directed({ ...parent, guild_id: event.guild_id }) &&
-        !this.db.prepare("SELECT 1 FROM guild_messages WHERE message=?").get(parent.id)) parent = undefined;
+    const parent = event.type === 19 ? event.referenced_message : undefined;
+    // Quoting someone's message to the coordinator could let in one that was dropped.
+    // If it did get in, the coordinator already has it under this ID.
+    const quote = parent && (parent.author.id === this.options.bot || !this.directed({ ...parent, guild_id: event.guild_id }));
     return {
       id: event.id,
       from: { id, name: cut(event.member?.nick || global_name || username || "unknown", 80), kind: this.kind(event) },
       text: cut(event.content, 2000),
       ...(event.attachments?.length ? { files: event.attachments.length } : {}),
-      ...(parent ? { replyTo: { id: parent.id, from: parent.author.id, text: cut(parent.content, 200) } } : {}),
+      ...(parent ? { replyTo: { id: parent.id, from: parent.author.id, ...(quote ? { text: cut(parent.content, 200) } : {}) } } : {}),
     };
   }
 
