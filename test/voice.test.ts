@@ -7,29 +7,28 @@ import { REST } from "discord.js";
 import { Coordinator, type Send } from "../src/coordinator.js";
 import { sendVoice } from "../src/private-send.js";
 import { toVoiceNote, waveform } from "../src/video.js";
-import { creditReserve, elevenLabs, Speaker, voiceSettings } from "../src/voice.js";
+import { elevenLabs, lowCredits, Speaker, voiceSettings } from "../src/voice.js";
 
 const profile = { voiceId: "SyntheticVoice00001", modelId: "eleven_v3" as const };
 const note = { data: Buffer.from("OggS synthetic"), seconds: 1.5, waveform: "AAAA" };
 const dm = "123456789012345678";
 const channel = "223456789012345678", bot = "323456789012345678";
 
-function setup(options: { left?: () => Promise<number>; cost?: number; speak?: () => Promise<never>;
-                          encode?: () => Promise<never>; deliver?: () => Promise<boolean>; now?: () => number; off?: boolean } = {}) {
+function setup(options: { left?: () => Promise<number>; speak?: () => Promise<Buffer<ArrayBuffer>>;
+                          encode?: () => Promise<never>; deliver?: () => Promise<boolean>; off?: boolean } = {}) {
   const texts: string[] = [], said: string[] = [], voices: string[] = [], reports: string[] = [];
   const speaker = new Speaker({
     provider: options.off ? undefined : {
       balance: options.left ?? (async () => 50_000),
       speak: async text => {
         said.push(text);
-        return options.speak ? options.speak() : { audio: Buffer.from("mp3"), cost: options.cost };
+        return options.speak ? options.speak() : Buffer.from("mp3");
       },
     },
     encode: options.encode ?? (async () => note),
     send: async id => { voices.push(id); return options.deliver ? options.deliver() : true; },
     text: async text => { texts.push(text); },
     report: reason => reports.push(reason),
-    now: options.now,
   });
   return { speaker, texts, said, voices, reports };
 }
@@ -51,47 +50,33 @@ test("the coordinator chooses voice per reply and it never changes ordinary text
   assert.equal(off.speaker.enabled, false);
 });
 
-test("the credit reserve includes projected and recent cost, and fails closed", async () => {
-  const text = "a".repeat(100);
-  for (const [left, voices] of [[creditReserve + 100, 1], [creditReserve + 99, 0], [NaN, 0]] as const) {
-    const s = setup({ left: async () => left });
-    await s.speaker.reply("[voice]" + text, dm);
-    assert.equal(s.voices.length, voices);
-    assert.equal(s.said.length, voices);
-    assert.equal(s.texts.length, 1 - voices);
+test("low or unknown credits send text, and voice returns once the balance does", async () => {
+  let left: () => Promise<number> = async () => lowCredits;
+  const s = setup({ left: () => left() });
+  for (const balance of [async () => lowCredits, async () => NaN, async () => { throw new Error("private detail"); }]) {
+    left = balance;
+    await s.speaker.reply("[voice]Hi", dm);
+    assert.match(s.texts.at(-1)!, /^Hi\n-# .*credit limit\.$/);
   }
-  const unknown = setup({ left: async () => { throw new Error("private detail"); } });
-  await unknown.speaker.reply("[voice]Hi", dm);
-  assert.match(unknown.texts[0]!, /^Hi\n-# .*credit limit\.$/);
-  assert.doesNotMatch(unknown.reports.join(), /private detail/);
-
-  // A stale balance cannot be spent twice, even by replies sent together.
-  let now = 0;
-  const stale = setup({ left: async () => creditReserve + 150, now: () => now });
-  await Promise.all([stale.speaker.reply("[voice]" + text, dm), stale.speaker.reply("[voice]" + text, dm)]);
-  assert.equal(stale.said.length, 1);
-  assert.equal(stale.texts.length, 1);
-  now = 11 * 60_000;
-  await stale.speaker.reply("[voice]" + text, dm);
-  assert.equal(stale.said.length, 2);
+  assert.equal(s.texts.length, 3);
+  assert.equal(s.said.length, 0);
+  assert.doesNotMatch(s.reports.join(), /private detail/);
+  // Nothing latches, and one long reply may dip below the mark.
+  left = async () => lowCredits + 1;
+  for (let i = 0; i < 3; i++) await s.speaker.reply("[voice]" + "a".repeat(2000), dm);
+  assert.equal(s.voices.length, 3);
+  assert.equal(s.texts.length, 3);
 });
 
-test("a failed request is charged once, never repeated, and an unexpected cost stops voice", async () => {
-  const failed = setup({ left: async () => creditReserve + 5, speak: async () => { throw new Error(); } });
-  await failed.speaker.reply("[voice]Hello", dm);
-  assert.equal(failed.said.length, 1);
-  await failed.speaker.reply("[voice]Hello", dm);
-  assert.equal(failed.said.length, 1);
-  assert.equal(failed.texts.length, 2);
-  for (const cost of [6, NaN]) {
-    const s = setup({ cost });
-    await s.speaker.reply("[voice]Hello", dm);
-    assert.equal(s.voices.length, 1);
-    assert.equal(s.speaker.enabled, false);
-    await s.speaker.reply("[voice]Again", dm);
-    assert.equal(s.said.length, 1);
-    assert.deepEqual(s.texts, ["Again"]);
-  }
+test("a failed request is never repeated and doesn't stop later replies", async () => {
+  let fail = true;
+  const s = setup({ speak: async () => { if (fail) throw new Error(); return Buffer.from("mp3"); } });
+  await s.speaker.reply("[voice]Hello", dm);
+  assert.equal(s.said.length, 1);
+  assert.equal(s.texts.length, 1);
+  fail = false;
+  await s.speaker.reply("[voice]Hello", dm);
+  assert.equal(s.voices.length, 1);
 });
 
 test("long replies and likely secrets stay text", async () => {
@@ -136,8 +121,9 @@ test("ElevenLabs calls are fixed, bounded and strict about balance", async () =>
   reply = () => new Response("private", { status: 401 });
   await assert.rejects(api.balance(), error => !/private/.test(String(error)));
   await assert.rejects(api.speak("Hi"), error => !/private/.test(String(error)));
-  reply = () => new Response("mp3", { headers: { "character-cost": "2" } });
-  assert.deepEqual(await api.speak("Hi"), { audio: Buffer.from("mp3"), cost: 2 });
+  // The reported charge never matters, however odd it looks.
+  reply = () => new Response("mp3", { headers: { "character-cost": "9999, x" } });
+  assert.deepEqual(await api.speak("Hi"), Buffer.from("mp3"));
   reply = () => new Response(Buffer.alloc(8 * 1024 * 1024 + 1));
   await assert.rejects(api.speak("Hi"));
   const last = calls.at(-1)!;
