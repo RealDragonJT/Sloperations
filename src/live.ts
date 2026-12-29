@@ -19,6 +19,8 @@ import { Attachments } from "./attachments.js";
 import { sendPrivate, sendVoice } from "./private-send.js";
 import { elevenLabs, Speaker, voiceSettings } from "./voice.js";
 import { toVoiceNote } from "./video.js";
+import { GuildChat } from "./guild.js";
+import { decider } from "./guild-decisions.js";
 
 const log = (message: string) => console.log(message);
 
@@ -52,8 +54,13 @@ async function start() {
     grant ? readFileSync(grant, "utf8").trim() : undefined, checkChat ? activityThread : undefined,
     steering ? activityThread : undefined);
   const t3 = new T3(call);
+  const guilds = process.env.COORDINATOR_GUILDS === "true";
+  if (guilds && !(steering && process.env.COORDINATOR_TOOLS === "true")) {
+    throw new Error("Server chat needs COORDINATOR_TOOLS and COORDINATOR_STEERING");
+  }
   const client = new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.DirectMessages],
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.DirectMessages,
+      ...(guilds ? [GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] : [])],
     allowedMentions: { parse: [], repliedUser: false },
     rest: { retries: 0, timeout: 15_000 },
   });
@@ -223,6 +230,12 @@ async function start() {
   const speaker = new Speaker({ provider: voice && elevenLabs(voice), encode: toVoiceNote,
     send: sendVoice(client.rest, dm.id, botId), text: post, report: log });
   const send = (text: string, id?: string) => id ? speaker.reply(text, id) : post(text);
+  let decide: ReturnType<typeof decider>;
+  try { decide = guilds ? decider(process.env) : undefined; }
+  catch { log("Server chat decider disabled. Check its settings."); }
+  const chat = store && guilds ? new GuildChat(store, client.rest, {
+    owner: userId, bot: botId, notify: post, report: log, decide, turn: compose => coordinator.serverTurn(compose),
+  }) : undefined;
   async function handle(event: Message & { id: string }) {
     if (stopping || !isOwnerDM(owner, event)) return;
     if (store) {
@@ -250,6 +263,10 @@ async function start() {
   });
   client.on(Events.Raw, packet => {
     if (packet.t !== "MESSAGE_CREATE") return;
+    if (packet.d.guild_id) {
+      void chat?.receive(packet.d).catch(() => log("Server message skipped"));
+      return;
+    }
     void handle(packet.d).catch(() => {
       log("DM processing failed. Check T3 before retrying.");
       void send("I couldn't confirm that request. Check T3 before retrying.").catch(() => {});
@@ -262,7 +279,7 @@ async function start() {
     clearTimeout(routingTimer);
     clearTimeout(deliveryTimer);
     clearTimeout(recoveryTimer);
-    await Promise.all([delivery, recovery]);
+    await Promise.all([delivery, recovery, chat?.close()]);
     store?.close();
     await routing;
     router?.close();

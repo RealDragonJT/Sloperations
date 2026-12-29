@@ -5,10 +5,12 @@ import { active } from "./activity.js";
 import type { Attachments } from "./attachments.js";
 import { IntakeError } from "./intake.js";
 import { transaction } from "./handoffs.js";
+import { guildTables } from "./guild.js";
 
 export type Profile = Owner & { project: string; bot: string };
 export type Policy = {
   zone: string; quiet?: [number, number]; social: boolean; attachments?: boolean; video?: boolean; nativeVideo?: boolean;
+  guilds?: boolean;
 };
 
 export function policy(env: NodeJS.ProcessEnv): Policy {
@@ -19,11 +21,12 @@ export function policy(env: NodeJS.ProcessEnv): Policy {
   const video = env.COORDINATOR_VIDEO === "true";
   const files = env.COORDINATOR_ATTACHMENTS === "true"
     ? { attachments: true, video, nativeVideo: video && env.COORDINATOR_NATIVE_VIDEO === "true" } : {};
-  if (!hours) return { zone, social, ...files };
+  const guilds = env.COORDINATOR_GUILDS === "true" ? { guilds: true } : {};
+  if (!hours) return { zone, social, ...files, ...guilds };
   if (!/^([01]?\d|2[0-3])-([01]?\d|2[0-3])$/.test(hours)) throw new Error("Invalid quiet hours");
   const [a, b] = hours.split("-").map(Number) as [number, number];
   if (a === b) throw new Error("Invalid quiet hours");
-  return { zone, quiet: [a, b], social, ...files };
+  return { zone, quiet: [a, b], social, ...files, ...guilds };
 }
 
 function quiet(now: number, p: Policy) {
@@ -69,6 +72,7 @@ export function openStore(file: string, project: string, profile?: Profile, sett
         CREATE INDEX IF NOT EXISTS notification_pending ON notifications(retry) WHERE sent IS NULL;
         CREATE TABLE IF NOT EXISTS file_progress (id TEXT PRIMARY KEY, confirmed INTEGER, failure TEXT);
         CREATE TABLE IF NOT EXISTS file_jobs (id TEXT PRIMARY KEY, count INTEGER, status TEXT);
+        ${guildTables}
       `);
       // Also protect upgrades of an existing conversation database.
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation'").get() &&
