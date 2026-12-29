@@ -132,6 +132,9 @@ async function start() {
       nextCleanup = Date.now() + 300000;
       try { attachments.clean(); } catch { log("Private attachment cleanup failed"); }
     }
+    // A server turn can outlast the bridge that started it. Without server chat, nothing else ends its limits.
+    const thread = !chat && store.prepare("SELECT 1 FROM guild_turn").get() ? coordinator.threadId() : undefined;
+    if (thread) void t3.idle(thread).then(idle => { if (idle && !stopping) store.exec("DELETE FROM guild_turn"); }).catch(() => {});
     delivery = deliver(store, discord, Date.now, probe, attachments)
       .catch(() => log("Coordinator DM delivery pending"))
       .finally(() => {
@@ -237,7 +240,7 @@ async function start() {
   catch { log("Server chat decider disabled. Check its settings."); }
   const chat = store && guilds ? new GuildChat(store, client.rest, {
     owner: userId, bot: botId, notify: post, report: log,
-    decide, role: id => client.guilds.cache.get(id)?.members?.me?.roles.botRole?.id,
+    decide, attachments, role: id => client.guilds.cache.get(id)?.members?.me?.roles.botRole?.id,
     turn: compose => coordinator.serverTurn(compose),
     ended: (latest, run) => coordinator.serverTurnEnded(latest, run),
   }) : undefined;
