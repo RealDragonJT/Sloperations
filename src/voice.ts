@@ -81,7 +81,7 @@ export function elevenLabs({ key, profile }: { key: string; profile: VoiceProfil
       return Number(limit) - Number(used);
     },
     async speak(text: string) {
-      const response = await call("text-to-speech/" + profile.voiceId + "?output_format=mp3_44100_128", 90_000, {
+      const response = await call("text-to-speech/" + profile.voiceId + "?output_format=mp3_44100_128", 60_000, {
         method: "POST",
         body: JSON.stringify({ text, model_id: profile.modelId, ...(profile.settings ? { voice_settings: profile.settings } : {}) }),
       });
