@@ -102,7 +102,8 @@ test("long, private or unspeakable replies stay text", async () => {
     "Call 555-010-0000", "Key fixture_0123456789abcdef",
     "The password is fixture1", "Your API key is fixture", "The pass phrase is fixture words", "The login code is 1234",
     "Your PIN is 1234", "The token was fixture", "See src/fixture.txt",
-    "Use Authorization Bearer mF_9.B5f-4.1JqM", "Send Basic Zml4dHVyZQ==", "Try mF_9.B5f-4.1JqM", "The cookie is fixture"]) {
+    "Use Authorization Bearer mF_9.B5f-4.1JqM", "Send Basic Zml4dHVyZQ==", "Try mF_9.B5f-4.1JqM", "The cookie is fixture",
+    "The login key is hunter2", "The service key is fixture", "Your apikey is fixture", "The code is 1234", "Try hunter2", "It is fixture1"]) {
     const s = setup();
     await s.speaker.reply("[voice]" + text, spoken);
     assert.equal(s.said.length, 0, text);

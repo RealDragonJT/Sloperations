@@ -20,9 +20,14 @@ const direction = /\[[a-z][a-z ,'’-]{0,40}\](?!\()\s*/gi;
 const unspoken = new RegExp([
   /\w:\/\/|t3-thread:|\bwww\./, /`|<[@#:\/]/, /(?<!\w)~?\/\w|[a-z]:\\|\\\\|\w\/[\w.-]+\/|\w\/[\w-]*\.\w/,
   // Any talk of credentials. A plain sentence can hold one without looking like it.
-  /pass[ _-]?(?:word|code|phrase|key)|\bpwd\b|credential|\bsecrets?\b|\btokens?\b|\b(?:api|private|access|ssh|encryption|license|recovery|seed|signing)[ _-]?(?:key|phrase)/,
+  /pass[ _-]?(?:word|code|phrase|key)|\bpwd\b|credential|\bsecrets?\b|\btokens?\b|\bseed phrase/,
+  // Every key except in phrases such as "the key point".
+  /(?:\b|_|(?:api|login|access|private|service))keys?\b(?! (?:points?|parts?|things?|takeaways?|ideas?|changes?|differences?|reasons?|questions?|steps?)\b)/,
+  /\bcodes? (?:is|are|was|were)\b|\blog-?ins? (?:is|are|was|were)\b|\b(?:user ?name|pass) (?:is|are|was)\b/,
   /\b(?:log-?in|security|recovery|backup|verification|auth\w*|one[ -]time|2fa|mfa|access|pairing)[ _-]?(?:codes?|pin)\b|\bpin (?:is|code|number)\b|\botp\b/,
   /\bbearer\b|\bbasic [a-z\d+\/=]{6,}|\bauthorization\b|\bcookies?\b|\bsession[ _-]?id\b/,
+  // Letters mixed with digits, beyond short terms such as mp3 or 10am.
+  /\b(?=\w*\d)(?=\w*[a-z])\w{6,}/,
   /(?=[\w.-]*[a-z])(?=[\w.-]*\d)(?=[\w-]*[._])[\w.-]{10,}/,
   /\S@[\w-]+\.\w/, /\b\d{1,3}(?:\.\d{1,3}){3}\b/, /\b\d{3}\)?[ .-]\d{3}[ .-]\d{4}\b/,
   /\d{9}/, /\b[0-9a-f]{8}-[0-9a-f]{4}-/, /(?=[\w-]*\d)[\w-]{20,}/,
