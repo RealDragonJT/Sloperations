@@ -30,6 +30,8 @@ const unspoken = new RegExp([
   /\b(?=\w*\d)(?=\w*[a-z])\w{6,}/,
   /(?=[\w.-]*[a-z])(?=[\w.-]*\d)(?=[\w-]*[._])[\w.-]{10,}/,
   /\S@[\w-]+\.\w/, /\b\d{1,3}(?:\.\d{1,3}){3}\b/, /\b\d{3}\)?[ .-]\d{3}[ .-]\d{4}\b/,
+  // Card, account and other numbers in groups, but not dates.
+  /(?<![\w-])(?!\d{4}-\d\d-\d\d\b)\d{2,}(?:[ -]\d{2,}){2,}/, /(?:\d[ -]){6,}\d/,
   /\d{9}/, /\b[0-9a-f]{8}-[0-9a-f]{4}-/, /(?=[\w-]*\d)[\w-]{20,}/,
 ].map(part => part.source).join("|"), "i");
 
@@ -43,13 +45,13 @@ const requests = new RegExp([
   please + String.raw`(?:reply|answer|respond|tell|say|read|explain|describe|summari[sz]e|send|give|leave|record|do|use|talk|speak)\b.{0,80}?` + aloud + ending,
   please + String.raw`(?:with|in) your (?:own )?voice,`,
   please + String.raw`use your (?:own )?voice` + ending,
-  please + String.raw`(?:speak|talk|sing) (?:to|for) me(?: about\b.*|` + ending + ")",
+  please + String.raw`(?:speak|talk|sing) (?:to|for) me(?: about\b[^,]*$|` + ending + ")",
   please + String.raw`(?:let me|can i|could i|may i|i want to|i wanna|i'd like to|i would like to) hear (?:you|your voice|it from you)` + ending,
 ].join("|"), "i");
 // Questions about speaking are not requests to speak.
 const about = /\b(?:when|whether|if|why|how to|how you|how do|how does)\b|\b(?:reply|answer|respond|speak|talk|sing)(?:ing|s)\b|\bto (?:reply|answer|respond|speak|talk|say|read|sing|use)\b/i;
 const refusal = /(?:\b(?:no|not|never|without|stop|avoid|skip|disable|instead of|rather than)\b|n't\b).{0,40}\b(?:voice|audio|aloud|out loud|speak(?:ing)?|speech)\b|\b(?:text only|only text|just text|(?:in|as|by|via|with) (?:plain )?text|in writing|(?:type|write) (?:(?:me |us )?(?:back|it|that|this|out)|(?:me |us )?(?:your|the|an?) (?:\w+ )?(?:answer|reply|response))|(?:typed|written) (?:answer|reply|response))\b/i;
-const cancelled = /\b(?:never ?mind|cancel (?:that|this|it)|scratch that|forget (?:that|this|it)|on second thought|changed my mind|(?:don't|dont|do not) (?:do|bother|send)(?: with)? (?:that|this|it))\b/i;
+const cancelled = /\b(?:never ?mind|take (?:that|this|it) back|cancel (?:that|this|it)|scratch that|forget (?:that|this|it)|on second thought|changed my mind|(?:don't|dont|do not) (?:do|bother|send)(?: with)? (?:that|this|it))\b/i;
 // A typed request counts only when nothing else in the message could take it back.
 const doubt = /\b(?:no|nope|nah|not|never|dont|without|stop|avoid|skip|cancel|scratch|forget|wait|hold|unless|rather|text|type|typed|writ(?:e|ing|ten))\b|n't\b/i;
 
@@ -58,8 +60,12 @@ const doubt = /\b(?:no|nope|nah|not|never|dont|without|stop|avoid|skip|cancel|sc
 export function voiceRequest(event: Message) {
   const own = event.content.replaceAll("’", "'").replace(/^\s*>>>[^]*/m, "\n").replace(/^\s*>.*$/gm, "\n").replace(/```[^]*?(?:```|$)|`[^`]*`|"[^"]*"|“[^”]*”/g, " … ");
   const note = isVoiceNote(event);
-  const asked = own.split(/[.!?;\n]+/).some(sentence => requests.test(sentence.trim()) && !about.test(sentence));
-  const refused = refusal.test(own) || cancelled.test(own) || (asked && doubt.test(own));
+  const said = own.split(/[.!?;\n]+/).map(sentence => sentence.trim())
+    .filter(sentence => /\w|…/.test(sentence) && !/^(?:thanks|thank you|please|cheers)$/i.test(sentence));
+  const wants = said.map(sentence => requests.test(sentence) && !about.test(sentence));
+  // The request must come last, so nothing after it can take it back in words not known here.
+  const asked = wants.at(-1) === true;
+  const refused = refusal.test(own) || cancelled.test(own) || (wants.includes(true) && doubt.test(own));
   return { note, allowed: refused ? false : note || asked || undefined };
 }
 
