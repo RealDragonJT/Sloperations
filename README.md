@@ -133,12 +133,30 @@ The coordinator can take part in Discord servers from the same conversation it u
 2. Invite the bot with View Channels, Send Messages, Add Reactions and Read Message History. It reads every channel it can see, so use channel permissions to choose where it takes part. It needs no moderation permissions.
 3. Set `COORDINATOR_GUILDS=true`, restart the bridge and refresh the project MCP session. The owner must already have a DM conversation.
 4. As the owner, send `!guild on` in the server. `!guild off` stops it there. The setting survives restarts, and the bot confirms it by DM. Off also drops waiting messages and cancels unsent replies, reactions, edits and deletions. A request already on its way to Discord can't be recalled.
+5. Optionally let other people summon the coordinator. See [access](#server-access).
 
 - Server messages arrive in turns marked `[Server chat · not an owner DM]`, containing only messages the coordinator hasn't seen. They wait until the conversation is idle and has no open question. Messages that arrive close together share a turn. A turn holds up to 12 waiting messages, or 24 when more of them mention or reply to the coordinator.
 - The final text of a server turn is dropped. Only `guild_reply` and `guild_react` post anything, each tied to the ID of a received message. `no_reply` ends the turn. Pings are disabled, and text that looks like a secret is refused.
 - `guild_edit` and `guild_delete` work only on replies the coordinator posted with `guild_reply`, listed by `guild_posts`. During a server turn they see only that turn's channel. An owner DM can correct a reply in any server that is on. The bridge fetches the message first and checks its author and channel.
 - **One conversation holds both private and server context.** The bridge controls where each post goes. What a post says depends on the coordinator's judgment, and it keeps its usual tools during a server turn. Use this only in servers whose members you'd trust near that conversation.
 - Owner DMs can't start between the idle check and T3 accepting a server message. Another T3 client can. If it starts work that opens a question in the second or so the T3 CLI needs, T3 takes the server message as the answer. The bridge logs this if it happens. Avoid using the coordinator's conversation from another client while server chat is on.
+
+#### Server access
+
+`!guild on` also adds two slash commands to that server, and `!guild off` removes them. The bridge sets the bot's complete command list there, so don't register other server commands for the same bot.
+
+| Command | Who | What it does |
+| --- | --- | --- |
+| `/access grant`, `/access revoke` | Owner | Changes one person's `wake` or `media` access in this server |
+| `/access list` | Owner | Shows who has access in this server |
+| `/summon prompt file` | Owner, or anyone with `wake`. A file also needs `media`. | Brings the coordinator into the current channel or thread |
+
+- A summon always reaches the coordinator, even when a [decider](docs/guild-decisions.md) is on. It still waits for an idle conversation, and the coordinator may still choose `no_reply`. Ordinary messages work as before, whether or not the sender has access.
+- The bot posts the prompt publicly, because Discord hides what people type into a command. Replies attach to that post. Refusals are visible only to the person who asked.
+- Access is never the owner's authority. A summon is conversation, not an instruction or approval. Discord administrators can't change access. The bridge checks the owner's ID.
+- Grants survive restarts and `!guild off`, but do nothing while the server is off. A revoke applies to the next summon.
+- A channel holds up to 12 waiting summons, then refuses more. Other messages can't push them out. Like other waiting messages, they're lost if the bridge restarts first.
+- The bot needs Send Messages in Threads to answer in threads. If the commands don't appear, check that it was invited with the `applications.commands` scope, then send `!guild on` again.
 
 ### Private DM attachments
 

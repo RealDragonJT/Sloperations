@@ -55,6 +55,7 @@ Client.prototype.login = async function (this: Client) {
   let id = 0;
   const rest = (method: string) => async (path: string, options?: { body?: unknown }) => {
     if (method === "get") return { user: { id: owner } };
+    if (path.startsWith("/applications/")) { note("commands", { path, body: options?.body }); return []; }
     note("rest", { method, path, body: options?.body });
     return { id: String(960000000000000000n + BigInt(++id)), channel_id: dm };
   };
@@ -91,6 +92,15 @@ async function play(client: Client) {
     queuePost(db, ask, "reply", "Public reply");
     db.close();
     await until(() => posts().length === 2);
+    // The owner summons from a thread. Its echo is an interaction response, not a REST post here.
+    client.emit(Events.InteractionCreate, {
+      isChatInputCommand: () => true, commandName: "summon", applicationId: bot, guildId: server, channelId: "910000000000000002",
+      user: { id: owner, bot: false, username: "owner", globalName: null }, member: null, channel: { isThread: () => true },
+      appPermissions: { has: () => true },
+      options: { getString: () => "SUMMON hello", getAttachment: () => null },
+      reply: async (body: object) => { note("echo", { body }); return { resource: { message: { id: "940000000000000900" } } }; },
+    } as never);
+    await until(() => seen.some(s => s.kind === "cli" && String(s.input).includes("SUMMON hello")));
     say(me, "!guild off");
     await until(() => posts().length === 3);
     say(guest, "after it is off", mention);

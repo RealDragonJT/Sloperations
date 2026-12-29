@@ -93,6 +93,7 @@ function setup(t: TestContext, options: { decide?: Decide } = {}) {
   const rest = { fail: undefined as (() => unknown) | undefined, lost: 0, hold: undefined as Promise<void> | undefined };
   const posted = new Map<string, Partial<GuildEvent>>();
   const request = (method: string) => async (path: string, options?: { body?: unknown }) => {
+    if (path.startsWith("/applications/")) return []; // Covered in access.test.ts.
     calls.push({ method, path, body: options?.body as Call["body"] });
     const error = rest.fail?.();
     if (error) throw error;
@@ -561,7 +562,8 @@ test("off also stops a request discord.js is holding for a rate limit", async t 
     await s.chat.close();
     const bodies: string[] = [];
     // The real discord.js client and queue. Only the network call is replaced.
-    const rest = new REST({ retries: 0, makeRequest: (async (_url: string, init: RequestInit) => {
+    const rest = new REST({ retries: 0, makeRequest: (async (url: string, init: RequestInit) => {
+      if (url.includes("/applications/")) return Response.json([]);
       init.signal?.throwIfAborted();
       bodies.push(String(init.body));
       return bodies.length === 1

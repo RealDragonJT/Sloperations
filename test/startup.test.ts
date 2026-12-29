@@ -49,7 +49,10 @@ test("the real bridge starts with server chat, keeps DMs separate and stops clea
     [dms, "Server chat is off for that server."],
     [dms, "PRIVATE answer"],
   ]);
-  assert.equal(sends.length, 1);
+  assert.equal(sends.length, 2);
+  assert.match(sends[1]!.input, /"channel":"910000000000000002".*SUMMON hello.*"summon":true/);
+  assert.deepEqual(seen.filter(s => s.kind === "commands").map(s => [s.path, (s.body as unknown as object[]).length]),
+    [2, 0].map(n => ["/applications/920000000000000001/guilds/900000000000000002/commands", n]));
   assert.match(sends[0]!.input, /PUBLIC hello/);
   assert.doesNotMatch(sends[0]!.input, /PRIVATE|before it is on|after it is off/);
   // The steering grant carries the owner's DM and nothing from the server.
@@ -66,6 +69,7 @@ test("without the setting the real bridge ignores servers and requests no extra 
   assert.equal(seen[0]!.intents, 1 | 1 << 12);
   assert.deepEqual(posts.map(p => [p.path, p.body.content]), [[dms, "PRIVATE answer"]]);
   assert.equal(sends.length, 0);
+  assert.equal(seen.filter(s => s.kind === "commands").length, 0);
 });
 
 test("server chat refuses to start without its required settings", { timeout: 40000 }, async t => {

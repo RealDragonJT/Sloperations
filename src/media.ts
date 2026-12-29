@@ -7,8 +7,8 @@ import { ensureMemory, ensureSpace, storageFailure } from "./resources.js";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-// origin is set by the bridge for forwarded files, never by a filename or caption.
-export type Attachment = { id: string; filename: string; size: number; url: string; content_type?: string; origin?: string };
+// The bridge sets origin for forwarded files and ephemeral for slash command files. No filename or caption can.
+export type Attachment = { id: string; filename: string; size: number; url: string; content_type?: string; origin?: string; ephemeral?: true };
 export type Upload = { name: string; data: Buffer; contentType: string };
 export const MiB = 1024 * 1024;
 export const limits = "Use PNG, JPEG, WebP, UTF-8 text/code or a text PDF. Discord controls upload sizes.";

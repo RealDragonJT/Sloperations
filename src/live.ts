@@ -20,6 +20,7 @@ import { sendPrivate, sendVoice } from "./private-send.js";
 import { elevenLabs, Speaker, voiceSettings } from "./voice.js";
 import { toVoiceNote } from "./video.js";
 import { GuildChat } from "./guild.js";
+import { onCommand } from "./access.js";
 import { decider } from "./guild-decisions.js";
 
 const log = (message: string) => console.log(message);
@@ -260,6 +261,10 @@ async function start() {
   }
   client.on(Events.InteractionCreate, event => {
     if (stopping) return;
+    if (event.isChatInputCommand()) {
+      void onCommand(event, { db: store, chat, owner: userId, bot: botId }).catch(() => log("Server command failed"));
+      return;
+    }
     void onControl(event, { guildId: guild, botId, ownerId: userId }, bridge, coordinator, send)
       .catch(() => log("Discord question interaction failed. Check T3 before retrying."));
   });
