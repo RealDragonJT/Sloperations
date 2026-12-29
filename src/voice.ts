@@ -16,9 +16,12 @@ const settling = 10 * 60_000;
 
 const marker = /^\s*\[voice\]\s*/i;
 const direction = /\[[a-z][a-z ,'’-]{0,40}\](?!\()\s*/gi;
-// Links, code, mentions, paths, email, IP addresses, phone numbers, IDs and tokens.
+// Links, code, credentials, mentions, paths, email, IP addresses, phone numbers, IDs and tokens.
 const unspoken = new RegExp([
-  /\w:\/\/|t3-thread:|\bwww\./, /`|<[@#:\/]/, /(?<!\w)~?\/\w|[a-z]:\\|\\\\|\w\/[\w.-]+\//,
+  /\w:\/\/|t3-thread:|\bwww\./, /`|<[@#:\/]/, /(?<!\w)~?\/\w|[a-z]:\\|\\\\|\w\/[\w.-]+\/|\w\/[\w-]*\.\w/,
+  // Any talk of credentials. A plain sentence can hold one without looking like it.
+  /pass[ _-]?(?:word|code|phrase|key)|\bpwd\b|credential|\bsecrets?\b|\btokens?\b|\b(?:api|private|access|ssh|encryption|license|recovery|seed|signing)[ _-]?(?:key|phrase)/,
+  /\b(?:log-?in|security|recovery|backup|verification|auth\w*|one[ -]time|2fa|mfa|access|pairing)[ _-]?(?:codes?|pin)\b|\bpin (?:is|code|number)\b|\botp\b/,
   /\S@[\w-]+\.\w/, /\b\d{1,3}(?:\.\d{1,3}){3}\b/, /\b\d{3}\)?[ .-]\d{3}[ .-]\d{4}\b/,
   /\d{9}/, /\b[0-9a-f]{8}-[0-9a-f]{4}-/, /(?=[\w-]*\d)[\w-]{20,}/,
 ].map(part => part.source).join("|"), "i");
