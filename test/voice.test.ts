@@ -96,11 +96,23 @@ test("a failed request is charged once, never repeated, and an unexpected cost s
 
 test("long, private or unspeakable replies stay text", async () => {
   for (const text of ["a".repeat(901), "See https://example.com", "Open /home/fixture/file", "Run ```ls```",
-    "ID 01234567-89ab-cdef-0123-456789abcdef", "password: synthetic-fixture-value"]) {
+    "ID 01234567-89ab-cdef-0123-456789abcdef", "password: synthetic-fixture-value",
+    "Open `/home/fixture/private`.", "Open (/etc/fixture)", "Look in ~/fixture", "Look in src/fixture/file", "C:\\fixture",
+    "Run `ls`", "The owner ID is 123456789012345678.", "Ask <@123>", "Write to fixture@example.com", "It is at 192.0.2.10",
+    "Call 555-010-0000", "Key fixture_0123456789abcdef"]) {
     const s = setup();
     await s.speaker.reply("[voice]" + text, spoken);
     assert.equal(s.said.length, 0, text);
     assert.ok(s.texts[0]!.startsWith(text));
+  }
+});
+
+test("ordinary speech with numbers, dates and slashes is spoken", async () => {
+  for (const text of ["It ran 24/7 and/or on 2026-12-28 at 10:30.", "That costs $1,250.50, about 3.5 percent.",
+    "[laughs] Version 1.2.3 is a state-of-the-art, well-thought-out release!"]) {
+    const s = setup();
+    await s.speaker.reply("[voice]" + text, spoken);
+    assert.deepEqual(s.said, [text]);
   }
 });
 

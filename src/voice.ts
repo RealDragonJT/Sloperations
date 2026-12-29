@@ -16,7 +16,12 @@ const settling = 10 * 60_000;
 
 const marker = /^\s*\[voice\]\s*/i;
 const direction = /\[[a-z][a-z ,'’-]{0,40}\](?!\()\s*/gi;
-const unspoken = /https?:|t3-thread:|```|\b[0-9a-f]{8}-[0-9a-f]{4}-|(?:^|\s)(?:~?\/[\w.-]+\/|[a-z]:\\)/i;
+// Links, code, mentions, paths, email, IP addresses, phone numbers, IDs and tokens.
+const unspoken = new RegExp([
+  /\w:\/\/|t3-thread:|\bwww\./, /`|<[@#:\/]/, /(?<!\w)~?\/\w|[a-z]:\\|\\\\|\w\/[\w.-]+\//,
+  /\S@[\w-]+\.\w/, /\b\d{1,3}(?:\.\d{1,3}){3}\b/, /\b\d{3}\)?[ .-]\d{3}[ .-]\d{4}\b/,
+  /\d{9}/, /\b[0-9a-f]{8}-[0-9a-f]{4}-/, /(?=[\w-]*\d)[\w-]{20,}/,
+].map(part => part.source).join("|"), "i");
 
 const isVoiceNote = (event: Message) => ((event.flags ?? 0) & 8192) !== 0;
 
