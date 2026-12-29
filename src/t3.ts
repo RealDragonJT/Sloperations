@@ -156,24 +156,36 @@ export class T3 {
     await this.tool("t3_queue", { action: "promote_to_steer", threadId, queuedRunId, targetRunId });
   }
 
-  async progress(threadId: string): Promise<Progress> {
-    const data = await this.tool("t3_thread_read", { threadId, ...activityPage });
-    if (!record(data) || !record(data.thread) || data.thread.threadId !== threadId || data.thread.movedTo ||
-        typeof data.thread.pendingRequestCount !== "number" ||
-        !Array.isArray(data.items) || !Array.isArray(data.recentRuns)) throw new Error("Invalid progress page");
+  // Reads the newest page, then older ones only while a sought message is missing.
+  async progress(threadId: string, seek: readonly string[] = []): Promise<Progress> {
+    const read = async (beforePosition?: number) => {
+      const data = await this.tool("t3_thread_read", { threadId, ...activityPage,
+        ...(beforePosition === undefined ? {} : { beforePosition }) });
+      if (!record(data) || !record(data.thread) || data.thread.threadId !== threadId || data.thread.movedTo ||
+          typeof data.thread.pendingRequestCount !== "number" ||
+          !Array.isArray(data.items) || !Array.isArray(data.recentRuns)) throw new Error("Invalid progress page");
+      for (const item of data.items) {
+        if (!record(item) || item.type !== "user_message" || !nonempty(item.messageId) || !nonempty(item.runId)) continue;
+        if (!messages.has(item.messageId)) {
+          messages.set(item.messageId, { runId: item.runId, read: item.status === "completed" });
+        }
+      }
+      return { thread: data.thread, runs: data.recentRuns, earlier: data.earlierPosition };
+    };
     const runs: Progress["runs"] = new Map(), messages: Progress["messages"] = new Map();
-    for (const run of data.recentRuns) {
+    const first = await read();
+    for (const run of first.runs) {
       if (!record(run) || !nonempty(run.runId) || !nonempty(run.status) || typeof run.ordinal !== "number") {
         throw new Error("Invalid run");
       }
       runs.set(run.runId, { ordinal: run.ordinal, status: run.status });
     }
-    for (const item of data.items) {
-      if (!record(item) || item.type !== "user_message" || !nonempty(item.messageId) || !nonempty(item.runId)) continue;
-      messages.set(item.messageId, { runId: item.runId, read: item.status === "completed" });
+    let { earlier } = first;
+    for (let page = 1; page < 12 && typeof earlier === "number" && earlier > 0 && seek.some(id => !messages.has(id)); page++) {
+      ({ earlier } = await read(earlier));
     }
-    const active = data.thread.activeRunId;
-    return { active: nonempty(active) ? active : undefined, pending: data.thread.pendingRequestCount, runs, messages };
+    const active = first.thread.activeRunId;
+    return { active: nonempty(active) ? active : undefined, pending: Number(first.thread.pendingRequestCount), runs, messages };
   }
 
   async waitRun(threadId: string, runId: string, timeoutMs: number, settled = false) {

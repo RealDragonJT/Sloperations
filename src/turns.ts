@@ -5,7 +5,8 @@ type Clock = { pace?: number; missing?: number };
 type Entry = Sent & {
   alone: boolean;
   queued: string; // Its original run. T3 cancels this when the message is steered.
-  steered: boolean;
+  cancelled: boolean;
+  steered: boolean; // Accepted, but not in any run right now.
   send: (text: string) => Promise<void>;
   resolve: () => void;
   reject: (error: unknown) => void;
@@ -43,7 +44,7 @@ export class Turns {
     const sent = await this.queue(thread, id, prompt);
     let entry!: Entry;
     const done = new Promise<void>((resolve, reject) => {
-      entry = { ...sent, queued: sent.runId, alone, steered: false, send, resolve, reject };
+      entry = { ...sent, queued: sent.runId, alone, cancelled: false, steered: false, send, resolve, reject };
     });
     done.catch(() => {});
     this.waiting.push(entry);
@@ -88,13 +89,24 @@ export class Turns {
     }
   }
 
-  private page(thread: string) { return this.retry(() => this.api.progress(thread)); }
+  private page(thread: string, head: Entry) { return this.retry(() => this.read(thread, head)); }
 
-  private look(thread: string, run: string, settled = false) {
+  // A busy run can push a steered message off the newest page. Look further
+  // back before treating it as moved.
+  private async read(thread: string, head: Entry) {
+    const page = await this.api.progress(thread);
+    const seek = [head, ...this.waiting].filter(entry => {
+      entry.cancelled ||= page.runs.get(entry.queued)?.status === "cancelled";
+      return entry.cancelled && !page.messages.has(entry.messageId);
+    });
+    return seek.length ? this.api.progress(thread, seek.map(entry => entry.messageId)) : page;
+  }
+
+  private look(thread: string, head: Entry, run: string, settled = false) {
     return this.retry(async () => {
       const started = Date.now();
       const wait = await this.api.waitRun(thread, run, this.pace, settled);
-      const page = await this.api.progress(thread);
+      const page = await this.read(thread, head);
       const ended = !wait.timedOut && finished.has(wait.status);
       // A wait can return early while a question is open. Never spin on it.
       if (!ended) await this.sleep(Math.max(0, this.pace - (Date.now() - started)));
@@ -105,14 +117,15 @@ export class Turns {
   private locate(entry: Entry, page: Progress) {
     const item = page.messages.get(entry.messageId);
     entry.runId = item?.runId ?? entry.queued;
-    entry.steered = !item && page.runs.get(entry.queued)?.status === "cancelled";
+    entry.cancelled ||= page.runs.get(entry.queued)?.status === "cancelled";
+    entry.steered = !item && entry.cancelled;
     return item;
   }
 
   private async follow(thread: string, head: Entry) {
     // A late steer reappears under a new run once that run starts.
     for (const start = Date.now(); head.steered;) {
-      const page = await this.page(thread);
+      const page = await this.page(thread, head);
       this.locate(head, page);
       if (!head.steered) break;
       if (this.stopping) return this.left();
@@ -122,16 +135,16 @@ export class Turns {
     // T3 can continue a run under a new ID after a restart.
     const runs = new Set([head.runId]);
     for (let run = head.runId; ;) {
-      const { wait, page, ended } = await this.look(thread, run);
+      const { wait, page, ended } = await this.look(thread, head, run);
       runs.add(run = wait.runId);
       if (!ended) {
         if (this.stopping) return this.left();
         if (page.runs.get(run)?.status === "running" && !page.pending) await this.steer(thread, run, runs, head, page);
         continue;
       }
-      await this.absorb(thread, runs, wait.status);
+      await this.absorb(thread, head, runs, wait.status);
       if (wait.status !== "completed") throw new Error("No coordinator reply");
-      const result = await this.settle(thread, run);
+      const result = await this.settle(thread, head, run);
       const text = await this.retry(() => this.reply(thread, result));
       if (!text.trim()) throw new Error("No coordinator reply");
       await head.send(text);
@@ -165,9 +178,9 @@ export class Turns {
 
   // After the run ends, only messages it actually read share its reply.
   // T3 gives an unread one a new run. Wait for that move before going on.
-  private async absorb(thread: string, runs: Set<string>, status: string) {
+  private async absorb(thread: string, head: Entry, runs: Set<string>, status: string) {
     for (const start = Date.now(); ;) {
-      const page = await this.page(thread);
+      const page = await this.page(thread, head);
       const moving: Entry[] = [];
       for (const entry of [...this.waiting]) {
         const item = this.locate(entry, page);
@@ -188,10 +201,10 @@ export class Turns {
 
   // Keep one final reply when delegated work outlives the run. Any newer
   // message ends the wait, so its answer is never mistaken for this one.
-  private async settle(thread: string, run: string) {
+  private async settle(thread: string, head: Entry, run: string) {
     let outlived = false;
     for (let grace = 0; ;) {
-      const { wait, page } = await this.look(thread, run, true);
+      const { wait, page } = await this.look(thread, head, run, true);
       const own = page.runs.get(run);
       const later = own ? [...page.runs].filter(([, r]) => r.ordinal > own.ordinal) : [];
       if (!own || this.stopping || this.waiting.length || page.pending ||

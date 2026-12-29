@@ -62,10 +62,11 @@ class Host implements TurnApi {
     for (const item of late) this.add(item.messageId);
     this.next();
   }
-  async progress(): Promise<Progress> {
+  hidden = new Set<string>();
+  async progress(_ = "", seek: readonly string[] = []): Promise<Progress> {
     return { active: this.current?.id, pending: this.pending,
       runs: new Map(this.runs.map(r => [r.id, { ordinal: r.ordinal, status: r.status }])),
-      messages: new Map(this.items.map(i => [i.messageId, { runId: i.runId, read: i.read }])) };
+      messages: new Map(this.items.filter(i => seek.length || !this.hidden.has(i.messageId)).map(i => [i.messageId, { runId: i.runId, read: i.read }])) };
   }
   async waitRun(_: string, id: string, _ms: number, settled = false) {
     const run = this.runs.find(r => r.id === id)!;
@@ -264,6 +265,38 @@ test("an unconfirmed steer is reported without holding back the finished reply",
   assert.equal(turns.active, false);
 });
 
+test("a steer that scrolls off the newest page is still answered once", async () => {
+  const { host, sent, dm } = setup();
+  const all = [dm("a"), dm("b")];
+  host.hidden.add("m:b");
+  await until(() => host.steers.length === 1);
+  await sleep(10);
+  host.read();
+  host.finish("both");
+  await Promise.all(all);
+  assert.deepEqual(sent, ["both"]);
+});
+
+test("progress reads older pages only while a sought message is missing", async () => {
+  const reads: (number | undefined)[] = [];
+  const item = (messageId: string, status = "completed") => ({ type: "user_message", messageId, runId: "r", status });
+  const api = new T3(async (_, params) => {
+    const before = (params as { arguments: { beforePosition?: number } }).arguments.beforePosition;
+    reads.push(before);
+    const page = before === undefined ? [item("new"), item("same", "pending")] : before === 50 ? [item("same")] : [item("old")];
+    return { thread: { threadId: "chat", pendingRequestCount: 0, activeRunId: "r" }, items: page,
+      recentRuns: [{ runId: "r", ordinal: 1, status: "running" }], earlierPosition: before === undefined ? 50 : before === 50 ? 25 : null };
+  });
+  await api.progress("chat", ["new"]);
+  assert.deepEqual(reads.splice(0), [undefined]);
+  const page = await api.progress("chat", ["old"]);
+  assert.deepEqual(reads.splice(0), [undefined, 50, 25]);
+  assert.equal(page.messages.get("same")?.read, false);
+  assert.ok(page.messages.has("old"));
+  await api.progress("chat", ["gone"]);
+  assert.equal(reads.length, 3);
+});
+
 test("a failed Discord delivery is not repeated and does not block later messages", async () => {
   const { host, sent, turns, dm } = setup();
   let posts = 0;
@@ -459,8 +492,12 @@ test("the dedicated grant is pinned to steering one conversation", async () => {
     await refused("t3_thread_send", send, via);
     await refused("t3_queue", steer, via);
   }
-  await assert.rejects(call("tools/call", { name: "t3_thread_read", arguments: { threadId: "other", ...activityPage } }));
+  for (const patch of [{ threadId: "other" }, { threadId: "other", beforePosition: 1 }, { beforePosition: "1" }]) {
+    await assert.rejects(call("tools/call", { name: "t3_thread_read", arguments: { threadId: "chat", ...activityPage, ...patch } }));
+  }
   assert.equal(seen.length, 4);
+  await call("tools/call", { name: "t3_thread_read", arguments: { threadId: "chat", ...activityPage, beforePosition: 50 } });
+  assert.deepEqual(seen.at(-1), ["t3_thread_read", "Bearer session"]);
 
   const denied = new T3(localMcp(1234, async () => "session", async () => Response.json({ id: 1, result: {
     isError: true, content: [{ type: "text", text: JSON.stringify({ code: "runtime_mode_escalation_denied" }) }] } }),

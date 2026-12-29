@@ -69,7 +69,9 @@ export function localMcp(port: number, run: Cli = cli, request = fetch, answerTo
       const chat = args.view === "messages" && [activityThread?.(), steerThread?.()].includes(args.threadId);
       const allowed = chat ? activityPage : metadataOnly;
       if (Object.entries(allowed).some(([k, value]) => args[k] !== value) ||
-          Object.keys(args).some(k => k !== "threadId" && (chat || k !== "environmentId") && !Object.hasOwn(allowed, k))) {
+          Object.keys(args).some(k => k !== "threadId" && !Object.hasOwn(allowed, k) &&
+            (chat ? k !== "beforePosition" || args.threadId !== steerThread?.() || !Number.isSafeInteger(args[k])
+              : k !== "environmentId"))) {
         throw new Error("Expected a metadata-only read");
       }
     }
