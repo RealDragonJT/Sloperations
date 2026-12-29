@@ -93,7 +93,7 @@ export class Coordinator {
       const context = warning ? "Skipped files. Never infer missing contents or act on incomplete instructions.\n" +
         warning + "\n" : "";
       return prefix + timing + note + context + prompt + event.content;
-    }, send);
+    }, send, about ? {} : undefined);
   }
 
   discuss(id: string, question: Question, send: Send) {
@@ -107,7 +107,6 @@ export class Coordinator {
   // The owner's decision on a server request card, as one turn of its own. The
   // final text goes to the owner. Resolves without a turn while T3 can't take one.
   async decided(id: string, compose: () => string | undefined, accepted: () => void, send: Send) {
-    // It only ever queues a new turn. The CLI could answer an open T3 question with it.
     const { turns, eventsReady } = this.config;
     const thread = this.threadId(), key = "decision/" + id;
     const taken = () => !!this.db.prepare("SELECT 1 FROM received WHERE message=?").get(key);
@@ -115,15 +114,17 @@ export class Coordinator {
     if (taken()) throw new Error("Unconfirmed decision");
     try {
       if (!turns || !thread || !eventsReady() || (await turns.check(thread)).pending) return;
-      await this.turn(key, async () => compose(), send, { live: () => !!compose(), accepted });
+      await this.turn(key, async () => compose(), send, { alone: true, live: () => !!compose(), accepted });
     } catch (error) {
       // Nothing was sent yet, so this can wait for T3 to come back.
       if (taken()) throw error;
     }
   }
 
+  // Words about a server request must only ever start a new turn. The CLI fallback
+  // could hand them to a T3 question that just opened, so strict turns never use it.
   private turn(id: string, input: string | ((timing: string) => Promise<string | undefined>), send: Send,
-               decision?: { live: () => boolean; accepted: () => void }) {
+               strict?: { alone?: boolean; live?: () => boolean; accepted?: () => void }) {
     if (!this.config.eventsReady()) {
       return send("T3 is still syncing. I didn't start anything. Check !status, then resend your message.");
     }
@@ -159,13 +160,13 @@ export class Coordinator {
       if (!prompt) return;
       if (turns && thread) {
         try {
-          following = (await turns.submit(String(thread), id, prompt, !!decision || typeof input === "string",
-            text => send(text, id), decision?.live)).done;
-          decision?.accepted();
+          following = (await turns.submit(String(thread), id, prompt, !!strict?.alone || typeof input === "string",
+            text => send(text, id), strict?.live)).done;
+          strict?.accepted?.();
           return;
         } catch (error) {
           // T3 refused the grant and took nothing. Queue it the ordinary way.
-          if (decision || !(error instanceof ResponseDenied)) throw error;
+          if (strict || !(error instanceof ResponseDenied)) throw error;
           this.config.report?.("T3 refused steering. Queueing owner DMs.");
         }
       }

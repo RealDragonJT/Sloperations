@@ -242,7 +242,7 @@ async function start() {
     ended: (latest, run) => coordinator.serverTurnEnded(latest, run),
   }) : undefined;
   const requests = store && chat ? new Requests(store, client.rest, {
-    ...owner, bot: botId, report: log, warn: (id, text) => { enqueue(store, "request/" + id, "task", text); }, hold: () => resting(store, Date.now(), !!probe),
+    ...owner, bot: botId, report: log, warn: (id, text) => { enqueue(store, "request#" + id, "task", text); }, hold: () => resting(store, Date.now(), !!probe),
     tell: (id, compose, accepted) => coordinator.decided(id, compose, accepted, send),
   }) : undefined;
   async function handle(event: Message & { id: string }) {

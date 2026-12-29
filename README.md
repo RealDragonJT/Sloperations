@@ -150,7 +150,7 @@ When someone on a server wants something only the owner can allow, the coordinat
 - Up to ten requests can be open, three per person. `guild_requests` lists them. During a server turn it shows only that channel's.
 - `!guild off` withdraws that server's open requests and any decision not yet handed over. New cards wait for quiet hours to end unless the owner is active. If the bridge can't confirm a handover, it saves a notice for the owner instead of repeating it.
 
-Settled requests are deleted ten days after they were made. A decision waiting for T3 is kept until it is handed over.
+Settled requests are deleted after ten days. A decision waiting for T3 is kept until it is handed over.
 
 ### Private DM attachments
 

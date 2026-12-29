@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { REST } from "discord.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -72,8 +73,8 @@ async function setup(t: TestContext) {
   };
   const chat = new GuildChat(db, {} as never, { owner: owner.id, bot, turn: async () => ({}), ended: async () => true,
     notify: async () => {}, report: text => { reports.push(text); }, parent: id => id === thread ? lobby : undefined, pace: 100000 });
-  const create = (store = db, to = coordinator) => new Requests(store, rest as never, { ...profile, hold: () => host.hold, pace: 3,
-    warn: (id, text) => { notices.push(text); enqueue(store, "request/" + id, "task", text); }, report: text => { reports.push(text); },
+  const create = (store = db, to = coordinator, via: unknown = rest) => new Requests(store, via as never, { ...profile, hold: () => host.hold, pace: 3,
+    warn: (id, text) => { notices.push(text); enqueue(store, "request#" + id, "task", text); }, report: text => { reports.push(text); },
     tell: (id, compose, accepted) => to.decided(id, compose, accepted, async text => { replies.push(text); }) });
   const requests = create();
   const closers: (() => Promise<unknown>)[] = [];
@@ -344,6 +345,60 @@ test("a refused grant never sends a decision through the CLI, which could answer
   await until(() => s.notices.length === 1);
   assert.match(s.notices[0]!, /couldn't confirm/);
   assert.equal(s.turns.length, 0);
+
+  // The owner's words about a card are held to the same rule.
+  const other = await s.ask({ request: "B" });
+  const cardOf = () => s.db.prepare("SELECT card FROM guild_requests WHERE id=?").get(other.id)!.card;
+  await until(() => !!cardOf());
+  const said = { ...event(owner, "yes"), type: 19, guild_id: undefined, channel_id: dm,
+    message_reference: { message_id: String(cardOf()), channel_id: dm } };
+  await assert.rejects(s.coordinator.receive(said, async () => {}, s.requests.about(said)));
+  assert.ok(!s.notices.includes("CLI used"));
+});
+
+test("revising back to approved wording asks again instead of reusing the old approval", async t => {
+  const s = await setup(t);
+  const once = await s.ask({ scope: "Once" });
+  const again = (scope: string) => openRequest(s.db, { message: once.said.id, kind: "media", request: "Look at a photo", scope }) as
+    { id: string; status: string; duplicate?: boolean };
+  await s.press("gr:" + once.id + ":approve");
+  assert.deepEqual([again("Once").id, again("Once").duplicate], [once.id, true]);
+  const daily = again("Every day"), back = again("Once");
+  assert.equal(s.status(daily.id), "replaced");
+  assert.equal(back.status, "pending");
+  assert.notEqual(back.id, once.id);
+});
+
+test("off also stops a card discord.js is holding for a rate limit", async t => {
+  const s = await setup(t);
+  await s.requests.close();
+  let sends = 0;
+  const rest = new REST({ retries: 0, makeRequest: (async (url: string, init: RequestInit) => {
+    init.signal?.throwIfAborted();
+    if (!String(url).endsWith("/messages")) return Response.json({ type: 0 });
+    sends++;
+    return new Response(JSON.stringify({ retry_after: 0.3, global: false, message: "slow" }),
+      { status: 429, headers: { "content-type": "application/json", "retry-after": "0.3" } });
+  }) as never }).setToken("synthetic");
+  const requests = s.create(s.db, s.coordinator, rest);
+  s.closers.push(() => requests.close());
+  const { id } = await s.ask();
+  await until(() => sends === 1);
+  await s.chat.receive(event(owner, "!guild off"));
+  await sleep(600);
+  assert.deepEqual([sends, s.status(id), s.reports.length], [1, "withdrawn", 0]);
+});
+
+test("a late handover keeps its request for the turn it starts", async t => {
+  const s = await setup(t);
+  const { id, said } = await s.ask();
+  s.host.pending = 1;
+  await s.press("gr:" + id + ":approve");
+  s.db.prepare("UPDATE guild_requests SET created=1,decided=2 WHERE id=?").run(id);
+  s.host.pending = 0;
+  await until(() => s.replies.length === 1);
+  await sleep(20);
+  assert.equal(queuePost(s.db, said.id, "reply", "Sure", { request: id }).status, "queued");
 });
 
 test("only the owner's answer makes an extra public reply available, once", async t => {
@@ -358,6 +413,12 @@ test("only the owner's answer makes an extra public reply available, once", asyn
   assert.equal(reply(b), "refused");
   closeRequest(s.db, b.id);
   assert.equal(reply(b), "queued");
+  const c = await s.ask({ request: "C" });
+  await until(() => !!s.db.prepare("SELECT card FROM guild_requests WHERE id=?").get(c.id)!.card);
+  closeRequest(s.db, c.id);
+  const late = String(s.db.prepare("SELECT card FROM guild_requests WHERE id=?").get(c.id)!.card);
+  assert.ok(s.requests.about({ ...event(owner, "what was this?"), type: 19, message_reference: { message_id: late, channel_id: dm } }));
+  assert.equal(reply(c), "refused", "a question after it closed settles nothing");
   s.db.exec("DELETE FROM guild_outbox");
   assert.equal(reply(b), "refused", "used once, even after the outbox is cleaned");
 });
