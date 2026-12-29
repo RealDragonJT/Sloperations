@@ -28,6 +28,7 @@ type Line = {
 type Room = {
   guild: string; lines: Line[]; timer?: NodeJS.Timeout;
   addressed: Set<string>; // Waiting messages to the coordinator from people with wake access.
+  gated: Set<string>; // Waiting messages that needed wake access to get in.
   ordinary: Map<string, boolean>; // Other waiting messages that can wake it, and whether the decider passed them.
 };
 type Options = {
@@ -176,33 +177,39 @@ export class GuildChat {
     const guild = event.guild_id!;
     const addressed = this.directed(event);
     // Discord can leave out the message a reply answers. It may be the coordinator's.
-    const unclear = event.type === 19 && !event.referenced_message;
+    const gated = addressed || (event.type === 19 && !event.referenced_message);
     // Without wake access, a message to the coordinator goes no further. It isn't kept as
     // context either, so it can't ride along with another message or sway the decider.
-    if ((addressed || unclear) && (event.webhook_id || event.author.bot || !allowed(this.db, guild, event.author.id, "wake"))) return;
+    if (gated && (event.webhook_id || event.author.bot || !allowed(this.db, guild, event.author.id, "wake"))) return;
     this.db.prepare("DELETE FROM guild_outbox WHERE sent<?").run(Date.now() - 86400000);
     this.db.prepare("DELETE FROM guild_messages WHERE at<?").run(Date.now() - 86400000);
     if (!this.db.prepare("INSERT OR IGNORE INTO guild_messages VALUES (?,?,?,?)")
       .run(event.id, guild, event.channel_id, Date.now()).changes) return;
 
     let room = this.rooms.get(event.channel_id);
-    if (!room) this.rooms.set(event.channel_id, room = { guild, lines: [], addressed: new Set(), ordinary: new Map() });
+    if (!room) this.rooms.set(event.channel_id, room = { guild, lines: [], addressed: new Set(), gated: new Set(), ordinary: new Map() });
     room.lines.push(this.line(event));
+    if (gated) room.gated.add(event.id);
     if (addressed) room.addressed.add(event.id);
     // A webhook feed is only background. Bots are ordinary participants.
     else if (!event.webhook_id) room.ordinary.set(event.id, false);
     // Drop old background first, so a busy channel can't push out a message to the coordinator.
     const extra = room.lines.length > 12 ? room.lines.findIndex(line => !room.addressed.has(line.id)) : -1;
-    if (extra >= 0) room.ordinary.delete(room.lines.splice(extra, 1)[0]!.id);
-    else if (room.lines.length > 24) room.addressed.delete(room.lines.shift()!.id);
+    if (extra >= 0) this.forget(room, room.lines[extra]!.id);
+    else if (room.lines.length > 24) this.forget(room, room.lines[0]!.id);
     if (addressed || !event.webhook_id) this.schedule(event.channel_id, room, this.pace * 1.5);
   }
 
-  // Call when someone loses wake access. Forgets their waiting messages to the coordinator.
+  private forget(room: Room, id: string) {
+    room.lines = room.lines.filter(line => line.id !== id);
+    for (const ids of [room.addressed, room.gated, room.ordinary]) ids.delete(id);
+  }
+
+  // Call when someone loses wake access. Forgets their waiting messages that needed it.
   dropRevoked(guild: string, user: string) {
     for (const room of this.rooms.values()) {
       if (room.guild !== guild) continue;
-      room.lines = room.lines.filter(line => line.from.id !== user || !room.addressed.delete(line.id));
+      for (const { id, from } of room.lines) if (from.id === user && room.gated.has(id)) this.forget(room, id);
     }
   }
 
@@ -256,6 +263,7 @@ export class GuildChat {
         composed = true;
         room.ordinary.clear();
         room.addressed.clear();
+        room.gated.clear();
         this.db.prepare("INSERT OR REPLACE INTO guild_turn VALUES (1,?,?,?,NULL)").run(room.guild, channel, latest);
         // Only what the coordinator hasn't seen. The conversation already holds the rest.
         return guidance + JSON.stringify({ server: room.guild, channel, you: this.options.bot, messages: room.lines.splice(0) });

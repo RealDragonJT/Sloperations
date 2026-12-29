@@ -241,6 +241,23 @@ test("a reply to an unknown message needs wake access, but isn't forced through"
   assert.deepEqual(s.decided.at(-1), ["unclear", "to a person"]);
 });
 
+test("a revoke also drops a waiting reply that only later proves to be to the coordinator", async t => {
+  const s = setup(t);
+  await s.say(owner, "!guild on");
+  await s.access("grant", guest, "wake");
+  s.state.busy = true;
+  await s.say(guest, "revoked", { type: 19, message_reference: { message_id: "960000000000000999" } });
+  await sleep(20);
+  s.db.prepare("INSERT INTO guild_posts VALUES ('960000000000000999',?,?,'1',1)").run(server, lobby); // The late receipt.
+  await s.access("revoke", guest, "wake");
+  s.state.busy = false;
+  await sleep(40);
+  assert.equal(s.turns.length, 0);
+  await s.say(admin, "ordinary");
+  await until(() => s.turns.length === 1);
+  assert.deepEqual(s.texts(), ["ordinary"]);
+});
+
 test("the access list shows everyone", async t => {
   const s = setup(t);
   await s.say(owner, "!guild on");
