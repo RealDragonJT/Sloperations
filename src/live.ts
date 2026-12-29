@@ -16,7 +16,9 @@ import { deliver, openStore, policy } from "./continuity.js";
 import { reconcile } from "./handoffs.js";
 import { activityProbe, noteDM } from "./activity.js";
 import { Attachments } from "./attachments.js";
-import { sendPrivate } from "./private-send.js";
+import { sendPrivate, sendVoice } from "./private-send.js";
+import { elevenLabs, Speaker, voiceSettings, type Final } from "./voice.js";
+import { toVoiceNote } from "./video.js";
 
 const log = (message: string) => console.log(message);
 
@@ -90,6 +92,7 @@ async function start() {
     report: log,
     compact: !!store,
     eventsReady: () => initialized,
+    voice: () => speaker.enabled,
     turns: steering ? new Turns(t3, finalReply(cli), log) : undefined,
     ...owner, project, provider: setting("T3_PROVIDER"), model: setting("T3_MODEL"),
   }, cli);
@@ -207,13 +210,20 @@ async function start() {
     }
     if (!stopping) timer = setTimeout(poll, delay);
   };
-  const send = async (text: string) => {
+  const post = async (text: string) => {
     // Keep private model output short and avoid cutting a surrogate pair in half.
     const limit = 1900;
     const shortened = text.length > 2000
       ? text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "") + "… (full reply in T3)" : text;
     await client.rest.post(Routes.channelMessages(dm.id), { body: body(shortened) });
   };
+  // A voice problem never stops the bridge. It leaves text replies as they are.
+  let voice: ReturnType<typeof voiceSettings>;
+  try { voice = voiceSettings(process.env); }
+  catch { log("Voice replies disabled. Check voice settings."); }
+  const speaker = new Speaker({ provider: voice && elevenLabs(voice), encode: toVoiceNote,
+    send: sendVoice(client.rest, dm.id, botId), text: post, report: log });
+  const send = (text: string, final?: Final) => final ? speaker.reply(text, final) : post(text);
   async function handle(event: Message & { id: string }) {
     if (stopping || !isOwnerDM(owner, event)) return;
     if (store) {

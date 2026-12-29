@@ -86,7 +86,7 @@ function setup() {
   const host = new Host(), sent: string[] = [], reports: string[] = [];
   const turns = new Turns(host, host.reply, r => reports.push(r), { pace: 1, missing: 40 });
   const dm = async (id: string, alone = false) =>
-    (await turns.submit("chat", id, id, alone, async text => { sent.push(text); })).done;
+    (await turns.submit("chat", id, id, alone, false, async text => { sent.push(text); })).done;
   return { host, sent, reports, turns, dm };
 }
 
@@ -118,6 +118,25 @@ test("a steer refused while the turn starts is retried without changing order", 
   host.finish("one");
   await Promise.all(all);
   assert.deepEqual(sent, ["one"]);
+});
+
+test("one voice request allows speech only for the turn that answers it", async () => {
+  const { host, turns } = setup();
+  const spoken: [string, boolean][] = [];
+  const dm = async (id: string, voice: boolean) =>
+    (await turns.submit("chat", id, id, false, voice, async (text, allowed) => { spoken.push([text, allowed]); })).done;
+  const all = [dm("a", false), dm("b", true), dm("c", true)];
+  await until(() => host.steers.length === 2);
+  host.items.find(i => i.messageId === "m:b")!.read = true;
+  host.finish("a and b");
+  await until(() => spoken.length === 1);
+  host.finish("c");
+  await Promise.all(all);
+  const last = dm("d", false);
+  await until(() => !!host.current);
+  host.finish("d");
+  await last;
+  assert.deepEqual(spoken, [["a and b", true], ["c", true], ["d", false]]);
 });
 
 test("a follow-up that misses the turn keeps its own reply", async () => {
@@ -300,7 +319,7 @@ test("progress reads older pages only while a sought message is missing", async 
 test("a failed Discord delivery is not repeated and does not block later messages", async () => {
   const { host, sent, turns, dm } = setup();
   let posts = 0;
-  const { done } = await turns.submit("chat", "a", "a", false, async () => { posts++; throw new Error("Discord"); });
+  const { done } = await turns.submit("chat", "a", "a", false, false, async () => { posts++; throw new Error("Discord"); });
   host.finish("lost");
   await assert.rejects(done, /Discord/);
   const next = dm("b");

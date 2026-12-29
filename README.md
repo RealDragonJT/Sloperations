@@ -36,6 +36,9 @@ Use a dedicated bot and a dedicated T3 project for the coordinator. The account 
 | `T3_PROVIDER`, `T3_MODEL` | Installed provider instance ID and model ID |
 | `T3_ANSWER_TOKEN_FILE` | Optional protected file with a dedicated MCP access token for the same local T3 host. Used for submitting question answers and, with `COORDINATOR_STEERING`, for owner DMs to the one coordinator conversation. |
 | `COORDINATOR_STEERING` | Optional. Set to `true` with `T3_ANSWER_TOKEN_FILE` to let follow-up DMs join the DM turn they follow. |
+| `COORDINATOR_VOICE` | Optional. Set to `true` with the next two settings to allow spoken DM replies. Off by default. |
+| `ELEVENLABS_KEY_FILE` | Protected file with a restricted ElevenLabs API key. Only the bridge reads it. |
+| `VOICE_PROFILE_FILE` | Private JSON file with `voiceId`, `modelId` (`eleven_v3`) and optional `settings`. Keep it outside the repository. |
 | `DISCOVER_FLEET` | Optional. Set to `true` with a private server layout and fleet configuration to discover direct T3 links and projects. |
 | `SHARE_QUESTIONS` | Optional. Set to `true` only if the owner can receive questions from every local project in Discord. |
 
@@ -133,6 +136,18 @@ Send a **new owner DM** with any combination of files, with or without a caption
 - The bridge checks task quiet hours before each upload. If delivery pauses, `delivery_status` shows `queued` with the number already `confirmed`. Only the remaining snapshots resume when allowed, provided they have not expired. Check `delivery_status` before claiming success. Reuse the ID on retries. A snapshot preserves the original bytes. The bridge groups uploads in order, up to 10 files per message, with the caption on the first message. Each file must fit the bot's [Discord upload allowance](https://docs.discord.com/developers/reference#uploading-files) and the [25 MiB message request](https://docs.discord.com/developers/resources/message#create-message) including multipart overhead. Split or compress a rejected file. Outgoing formats remain static images, text/code and text PDFs only. A `partial` result reports the number `confirmed` out of `total` and, when available, a safe `failure` reason. Check the DM before restaging any missing files with a new ID. A missing snapshot gives `unavailable`. A send in progress or a lost receipt gives `unconfirmed`. Check the DM before requesting a fresh send. The bridge never automatically retries uncertain uploads. Keep the normal automatic DM reply brief and avoid repeating the caption.
 
 Exclude the private `conversation.sqlite.media` sidecar, `STATE_DIRECTORY/private-media/` spool and staging folder from backups. The bridge checks free disk during transfers and reserves space for the host and database. It checks available memory before expensive operations. If resources are tight, free space or memory and retry the affected files. Downloads time out after 45 seconds without progress. A PDF worker has two minutes per document. The bridge clears uploaded snapshots after the attempt and sweeps expired content and staged files every five minutes while enabled. Tokens, originals and derived copies expire after 24 hours. Never put originals in staging. Discord, model providers and T3 history have separate retention policies.
+
+### Spoken DM replies on Linux
+
+With voice enabled, the coordinator can answer the owner's DM with a native Discord voice message in an existing ElevenLabs voice. This never creates or clones a voice. It has no server, call or file-sending path, and incoming audio stays local.
+
+The coordinator asks for speech by starting its final reply with `[voice]`. The bridge honors that only when the owner sent a voice note or asked for speech in a DM answered by that turn. Everything else stays text, including notices and question discussions. With voice off, the marker is removed and the reply is text.
+
+Only the final reply's own words go to ElevenLabs, up to 900 characters. Replies with links, code, private paths, IDs or likely secrets stay text. ElevenLabs can keep the spoken text and audio in the account's history. The returned MP3 is converted in memory in the same sandbox as incoming media.
+
+Before each request, the bridge reads the account's credit balance. The plan credits left after the projected cost must be at least 10,000, counting recent spoken replies twice in case usage is reported late. Usage-based credits never count. An unknown balance, a failed request or a conversion problem falls back to text with a short note. Requests are never repeated, because a failed one may still be charged. If one costs more than projected, voice stops until the bridge restarts. If Discord's receipt is lost, the bridge repeats the same nonce, then looks for the message before sending text. If it still can't tell, it sends nothing more and the reply stays in T3.
+
+Give the key only Text to Speech and User read access, with its own credit quota. Turn off usage-based billing. Private coordinator instructions must also allow spoken replies.
 
 ### Incoming video and audio on Linux
 

@@ -7,7 +7,8 @@ type Entry = Sent & {
   queued: string; // Its original run. T3 cancels this when the message is steered.
   cancelled: boolean;
   steered: boolean; // Accepted, but not in any run right now.
-  send: (text: string) => Promise<void>;
+  voice: boolean;
+  send: (text: string, voice: boolean) => Promise<void>;
   resolve: () => void;
   reject: (error: unknown) => void;
 };
@@ -21,6 +22,7 @@ export class Turns {
   private waiting: Entry[] = [];
   private loop: Promise<void> | undefined;
   private stopping = false;
+  private voice = false; // Whether any DM answered by the current turn allows speech.
   private readonly pace: number;
   private readonly missing: number;
   deliveredAt = 0;
@@ -40,11 +42,11 @@ export class Turns {
 
   // Queue first, so losing any later race leaves the message as its own turn.
   // Rejects with ResponseDenied only when T3 certainly did not take it.
-  async submit(thread: string, id: string, prompt: string, alone: boolean, send: Entry["send"]) {
+  async submit(thread: string, id: string, prompt: string, alone: boolean, voice: boolean, send: Entry["send"]) {
     const sent = await this.queue(thread, id, prompt);
     let entry!: Entry;
     const done = new Promise<void>((resolve, reject) => {
-      entry = { ...sent, queued: sent.runId, alone, cancelled: false, steered: false, send, resolve, reject };
+      entry = { ...sent, queued: sent.runId, alone, voice, cancelled: false, steered: false, send, resolve, reject };
     });
     done.catch(() => {});
     this.waiting.push(entry);
@@ -123,6 +125,7 @@ export class Turns {
   }
 
   private async follow(thread: string, head: Entry) {
+    this.voice = head.voice;
     // A late steer reappears under a new run once that run starts.
     for (const start = Date.now(); head.steered;) {
       const page = await this.page(thread, head);
@@ -147,7 +150,7 @@ export class Turns {
       const result = await this.settle(thread, head, run);
       const text = await this.retry(() => this.reply(thread, result));
       if (!text.trim()) throw new Error("No coordinator reply");
-      await head.send(text);
+      await head.send(text, this.voice);
       this.deliveredAt = Date.now();
       return;
     }
@@ -173,7 +176,10 @@ export class Turns {
   private cover(entry: Entry, error?: Error) {
     this.waiting.splice(this.waiting.indexOf(entry), 1);
     if (error) entry.reject(error);
-    else entry.resolve();
+    else {
+      this.voice ||= entry.voice;
+      entry.resolve();
+    }
   }
 
   // After the run ends, only messages it actually read share its reply.

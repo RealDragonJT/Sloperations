@@ -3,6 +3,7 @@ import { closeSync, fstatSync, openSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import { IntakeError } from "./intake.js";
 import { ensureSpace } from "./resources.js";
+import type { VoiceNote } from "./voice.js";
 
 type Source = string | Buffer;
 export type VideoInfo = { seconds: number; audio: boolean; audioOnly?: boolean; subtitles: number[] };
@@ -106,6 +107,30 @@ export async function toMp3(data: Source, seconds: number, dest: string) {
     rmSync(dest, { force: true });
     throw e;
   } finally { closeSync(fd); }
+}
+
+// What Discord clients upload: mono 48 kHz Opus in Ogg, with up to 256 loudness points.
+export async function toVoiceNote(audio: Buffer): Promise<VoiceNote> {
+  const convert = (bytes: number, ...args: string[]) => decode(audio, "ffmpeg", ["-nostdin", "-i", "/clip", "-map", "0:a:0",
+    "-map_metadata", "-1", "-ac", "1", ...args, "pipe:1"], bytes);
+  const rate = 8000, longest = 180;
+  const pcm = await convert(rate * 2 * longest, "-ar", String(rate), "-f", "s16le");
+  const data = await convert(2 * 1024 * 1024, "-ar", "48000", "-c:a", "libopus", "-b:a", "32k", "-f", "ogg");
+  const samples = Math.floor(pcm.length / 2), seconds = samples / rate;
+  if (seconds < 0.2 || data.toString("latin1", 0, 4) !== "OggS") throw invalid();
+  return { data, seconds: Math.round(seconds * 100) / 100, waveform: waveform(pcm, Math.min(256, Math.ceil(seconds * 10))) };
+}
+
+export function waveform(pcm: Buffer, points: number) {
+  const samples = Math.floor(pcm.length / 2);
+  const levels = Array.from({ length: points }, (_, i) => {
+    const from = Math.floor(i * samples / points), to = Math.max(from + 1, Math.floor((i + 1) * samples / points));
+    let sum = 0;
+    for (let s = from; s < to && s < samples; s++) sum += pcm.readInt16LE(s * 2) ** 2;
+    return Math.sqrt(sum / (to - from));
+  });
+  const peak = Math.max(...levels, 1);
+  return Buffer.from(levels.map(level => Math.round(level / peak * 255))).toString("base64");
 }
 
 function frame(data: Source, at: number, side: number) {
