@@ -235,7 +235,7 @@ async function start() {
   catch { log("Server chat decider disabled. Check its settings."); }
   const chat = store && guilds ? new GuildChat(store, client.rest, {
     owner: userId, bot: botId, notify: post, report: log, decide, turn: compose => coordinator.serverTurn(compose),
-    idle: () => coordinator.idle(),
+    ended: (latest, run) => coordinator.serverTurnEnded(latest, run),
   }) : undefined;
   async function handle(event: Message & { id: string }) {
     if (stopping || !isOwnerDM(owner, event)) return;

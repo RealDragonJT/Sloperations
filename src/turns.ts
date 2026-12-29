@@ -36,6 +36,19 @@ export class Turns {
   // Read directly. Starting the CLI for each DM can outlast a short turn.
   check(thread: string) { return this.api.progress(thread); }
 
+  // T3 can continue a run under a new ID after a restart. The wait follows it.
+  async ended(thread: string, run: string) {
+    const wait = await this.api.waitRun(thread, run, this.pace);
+    return !wait.timedOut && finished.has(wait.status);
+  }
+
+  // True only when nothing is running, queued or waiting for an answer.
+  async quiet(thread: string) {
+    const page = await this.api.progress(thread);
+    if (this.active || page.active || page.pending || [...page.runs.values()].some(r => !finished.has(r.status))) return;
+    return { latest: Math.max(0, ...[...page.runs.values()].map(r => r.ordinal)) };
+  }
+
   get active() { return this.loop !== undefined; }
 
   // Queue first, so losing any later race leaves the message as its own turn.

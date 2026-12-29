@@ -23,13 +23,13 @@ type Line = {
   files?: number;
   replyTo?: { id: string; from: string; text: string };
 };
-type Room = { guild: string; lines: Line[]; wake: boolean; timer?: NodeJS.Timeout };
+type Room = { guild: string; lines: Line[]; addressed: Set<string>; wake: boolean; timer?: NodeJS.Timeout };
 type Options = {
   owner: string;
   bot: string;
-  // Adds one turn to Astra's conversation. Composes only once the turn can start.
-  turn: (compose: () => string | undefined) => Promise<"done" | "busy" | "open">;
-  idle: () => Promise<boolean>;
+  // Adds one turn to the coordinator's conversation. Composes only once the turn can start.
+  turn: (compose: (latest: number) => string | undefined) => Promise<{ busy?: true; run?: string }>;
+  ended: (latest: number, run: string | null) => Promise<boolean>;
   notify: (text: string) => Promise<void>;
   report: (reason: string) => void;
   decide?: Decide;
@@ -52,7 +52,9 @@ export const guildTables = `
   CREATE TABLE IF NOT EXISTS guild_posts (
     message TEXT PRIMARY KEY, guild TEXT NOT NULL, channel TEXT NOT NULL, answered TEXT NOT NULL, at INTEGER NOT NULL
   );
-  CREATE TABLE IF NOT EXISTS guild_turn (id INTEGER PRIMARY KEY, guild TEXT NOT NULL, channel TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS guild_turn (
+    id INTEGER PRIMARY KEY, guild TEXT NOT NULL, channel TEXT NOT NULL, latest INTEGER NOT NULL, run TEXT
+  );
   CREATE TABLE IF NOT EXISTS guild_outbox (
     id TEXT PRIMARY KEY, guild TEXT NOT NULL, channel TEXT NOT NULL, message TEXT NOT NULL,
     action TEXT NOT NULL, value TEXT, sent INTEGER
@@ -60,14 +62,15 @@ export const guildTables = `
 `;
 
 // A server turn sees and changes only its own channel. Owner DMs have no such row.
-const inScope = `enabled=1 AND NOT EXISTS (SELECT 1 FROM guild_turn AS turn
+const available = "enabled=1 AND (SELECT json_extract(policy,'$.guilds') FROM profile WHERE id=1)=1";
+const inScope = `${available} AND NOT EXISTS (SELECT 1 FROM guild_turn AS turn
   WHERE turn.guild<>guild_posts.guild OR turn.channel<>guild_posts.channel)`;
 
 type Action = "reply" | "react" | "edit" | "delete";
 
-// Called by Astra's tools. The message ID alone picks the destination. Replies
+// Called by the coordinator's tools. The message ID alone picks the destination. Replies
 // and reactions need a message the bridge received. Edits and deletions need
-// one that Astra posted through guild_reply.
+// one it posted through guild_reply.
 export function queuePost(db: DatabaseSync, message: string, action: Action, value: string | null = null) {
   if (action === "react") {
     value = [value, value + "\uFE0F"].find(emoji => emojiPattern.test(emoji!)) ?? null;
@@ -78,7 +81,7 @@ export function queuePost(db: DatabaseSync, message: string, action: Action, val
   return transaction(db, () => {
     const own = action === "edit" || action === "delete";
     const target = db.prepare(`SELECT guild,channel FROM ${own ? "guild_posts" : "guild_messages"}
-      JOIN guilds USING(guild) WHERE message=? AND ${own ? inScope : "enabled=1"}`).get(message);
+      JOIN guilds USING(guild) WHERE message=? AND ${own ? inScope : available}`).get(message);
     if (!target) {
       return { status: "refused", reason: own ? "Not one of your messages in this channel, or server chat is off."
         : "Unknown message, or server chat is off." };
@@ -110,11 +113,11 @@ export class GuildChat {
     this.pace = options.pace ?? 1000;
     this.poll = setInterval(() => { void this.flush(); }, this.pace);
     // A server turn from before a restart may still be running.
-    if (db.prepare("SELECT 1 FROM guild_turn").get()) this.work = this.release();
+    if (db.prepare("SELECT 1 FROM guild_turn").get()) this.work = this.follow();
   }
 
   enabled(guild: string) {
-    return !this.stopping && !!this.db.prepare("SELECT 1 FROM guilds WHERE guild=? AND enabled=1").get(guild);
+    return !this.stopping && !!this.db.prepare(`SELECT 1 FROM guilds WHERE guild=? AND ${available}`).get(guild);
   }
 
   async receive(event: GuildEvent) {
@@ -133,12 +136,18 @@ export class GuildChat {
       .run(event.id, guild, event.channel_id, Date.now()).changes) return;
 
     let room = this.rooms.get(event.channel_id);
-    if (!room) this.rooms.set(event.channel_id, room = { guild, lines: [], wake: false });
+    if (!room) this.rooms.set(event.channel_id, room = { guild, lines: [], addressed: new Set(), wake: false });
     room.lines.push(this.line(event));
-    if (room.lines.length > 12) room.lines.shift();
     const addressed = event.mentions?.some(user => user.id === bot) || event.referenced_message?.author.id === bot;
-    if (addressed) room.wake = true;
-    // A webhook feed is background unless it addresses Astra. Bots are ordinary participants.
+    if (addressed) {
+      room.addressed.add(event.id);
+      room.wake = true;
+    }
+    // Drop old background first, so a busy channel can't push out a message to the coordinator.
+    const extra = room.lines.length > 12 ? room.lines.findIndex(line => !room.addressed.has(line.id)) : -1;
+    if (extra >= 0) room.lines.splice(extra, 1);
+    else if (room.lines.length > 24) room.lines.shift();
+    // A webhook feed is background unless it addresses the coordinator. Bots are ordinary participants.
     if (addressed || !event.webhook_id) this.schedule(event.channel_id, room, this.pace * 1.5);
   }
 
@@ -175,30 +184,33 @@ export class GuildChat {
       if (!await this.options.decide(said.at(-1)!, said.slice(0, -1))) return;
     }
     room.wake = true;
-    const outcome = await this.options.turn(() => {
-      if (!current()) return;
-      room.wake = false;
-      this.db.prepare("INSERT OR REPLACE INTO guild_turn VALUES (1,?,?)").run(room.guild, channel);
-      // Only what Astra hasn't seen. The conversation already holds the rest.
-      return guidance + JSON.stringify({ server: room.guild, channel, you: this.options.bot, messages: room.lines.splice(0) });
-    }).catch(() => {
-      this.options.report("Server chat turn failed. Not retried.");
-      return "open" as const;
-    });
-    if (outcome === "done") this.unbind();
-    if (outcome === "open") await this.release();
-    if (outcome === "busy" && current()) this.schedule(channel, room, this.pace * 5);
+    try {
+      const { busy, run } = await this.options.turn(latest => {
+        if (!current()) return;
+        room.wake = false;
+        room.addressed.clear();
+        this.db.prepare("INSERT OR REPLACE INTO guild_turn VALUES (1,?,?,?,NULL)").run(room.guild, channel, latest);
+        // Only what the coordinator hasn't seen. The conversation already holds the rest.
+        return guidance + JSON.stringify({ server: room.guild, channel, you: this.options.bot, messages: room.lines.splice(0) });
+      });
+      if (busy) {
+        if (current()) this.schedule(channel, room, this.pace * 5);
+        return;
+      }
+      if (run && !this.stopping) this.db.prepare("UPDATE guild_turn SET run=?").run(run);
+    } catch { this.options.report("Server chat turn not confirmed. Not retried."); }
+    await this.follow();
   }
 
-  private unbind() {
-    if (!this.stopping) this.db.prepare("DELETE FROM guild_turn").run();
-  }
-
-  // Keep the channel limit until the run has certainly ended.
-  private async release() {
+  // Keep the channel limit until that exact run ends, whatever is queued behind it.
+  private async follow() {
     while (!this.stopping) {
-      if (await this.options.idle()) return this.unbind();
-      await sleep(this.pace * 5);
+      const row = this.db.prepare("SELECT latest,run FROM guild_turn").get() as { latest: number; run: string | null } | undefined;
+      if (!row) return;
+      const ended = await this.options.ended(row.latest, row.run).catch(() => false);
+      if (this.stopping) return;
+      if (ended) this.db.prepare("DELETE FROM guild_turn").run();
+      else await sleep(this.pace);
     }
   }
 
@@ -212,11 +224,15 @@ export class GuildChat {
     if (this.stopping) return;
     const rows = this.db.prepare("SELECT * FROM guild_outbox WHERE sent IS NULL ORDER BY rowid").all() as Row[];
     for (const row of rows) {
-      for (let attempt = 0; attempt < 3 && this.enabled(row.guild); attempt++) {
-        // Claim it first, so a restart can't post it twice.
-        if (!attempt && !this.db.prepare("UPDATE guild_outbox SET sent=?,value=NULL WHERE id=? AND sent IS NULL")
-          .run(Date.now(), row.id).changes) break;
-        try { await this.act(row); break; }
+      if (!this.enabled(row.guild)) continue;
+      // Claim it first, so a restart can't post it twice. Turning the server off
+      // deletes the claim, and turning it on again doesn't bring it back.
+      const claim = Date.now();
+      if (!this.db.prepare("UPDATE guild_outbox SET sent=?,value=NULL WHERE id=? AND sent IS NULL").run(claim, row.id).changes) continue;
+      const live = () => this.enabled(row.guild) &&
+        !!this.db.prepare("SELECT 1 FROM guild_outbox WHERE id=? AND sent=?").get(row.id, claim);
+      for (let attempt = 0; attempt < 3 && live(); attempt++) {
+        try { await this.act(row, live); break; }
         catch (error) {
           const status = Number((error as { status?: number }).status);
           if (attempt === 2 || (status >= 400 && status < 500 && status !== 408)) {
@@ -231,7 +247,7 @@ export class GuildChat {
   }
 
   // Every request is safe to repeat. Discord ignores a second reply with the same nonce.
-  private async act({ id, guild, channel, message, action, value }: Row) {
+  private async act({ id, guild, channel, message, action, value }: Row, live: () => boolean) {
     const route = Routes.channelMessage(channel, message);
     const content = { content: value, allowed_mentions: { parse: [] }, flags: 4 };
     if (action === "react") {
@@ -244,11 +260,14 @@ export class GuildChat {
       this.db.prepare("INSERT OR IGNORE INTO guild_posts VALUES (?,?,?,?,?)").run(posted.id, guild, channel, message, Date.now());
     } else {
       // Discord lets moderators delete anyone's message. Check whose this is first.
-      const found = await this.rest.get(route) as GuildEvent;
+      const found = await this.rest.get(route).catch(error => {
+        if (error?.status === 404) this.db.prepare("DELETE FROM guild_posts WHERE message=?").run(message);
+        throw error;
+      }) as GuildEvent;
       if (found.id !== message || found.channel_id !== channel || found.author.id !== this.options.bot || found.webhook_id) {
-        throw Object.assign(new Error("Not Astra's message"), { status: 403 });
+        throw Object.assign(new Error("Not the coordinator's message"), { status: 403 });
       }
-      if (!this.enabled(guild)) return;
+      if (!live()) return;
       if (action === "edit") await this.rest.patch(route, { body: content });
       else {
         await this.rest.delete(route);

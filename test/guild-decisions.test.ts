@@ -36,7 +36,7 @@ test("either provider can skip a clearly unrelated message and sees only short s
   }
 });
 
-test("Astra still gets the message when a provider is absent, down, slow or wrong", async () => {
+test("the coordinator still gets the message when a provider is absent, down, slow or wrong", async () => {
   assert.equal(decider({}), undefined);
   assert.throws(() => decider({ GUILD_DECIDER: "other" }));
   assert.throws(() => decider({ GUILD_DECIDER: "jev" }));

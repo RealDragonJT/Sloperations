@@ -15,7 +15,7 @@ import { Turns } from "../src/turns.js";
 // Everything here is invented. Discord, T3 and the model are mocks. The bridge
 // code, database and tool process are real.
 const server = "900000000000000001", lobby = "910000000000000001";
-const astra = { id: "920000000000000001", username: "astra", bot: true };
+const self = { id: "920000000000000001", username: "helper", bot: true };
 const beta = { id: "920000000000000002", username: "beta", bot: true };
 const owner = { id: "930000000000000001", username: "owner" };
 const guest = { id: "930000000000000002", username: "guest" };
@@ -26,7 +26,7 @@ function event(author: GuildEvent["author"], content: string, extra: Partial<Gui
   return { id: String(940000000000000000n + BigInt(++next)), guild_id: server, channel_id: lobby, author, content,
     type: extra.referenced_message ? 19 : 0, ...extra };
 }
-const mention = (content: string) => event(guest, content, { mentions: [astra] });
+const mention = (content: string) => event(guest, content, { mentions: [self] });
 async function until(ready: () => boolean) {
   for (let i = 0; i < 1500 && !ready(); i++) await sleep(2);
   assert.ok(ready(), "Timed out");
@@ -38,13 +38,15 @@ type Run = { id: string; ordinal: number; status: string; prompt: string; reply:
 function setup(t: TestContext, options: { decide?: Decide } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "guild-"));
   const file = join(dir, "conversation.sqlite");
-  const profile = { userId: owner.id, dmChannelId: dm, project: "test", bot: astra.id };
-  const open = () => openStore(file, "test", profile, policy({ COORDINATOR_GUILDS: "true" }));
+  const profile = { userId: owner.id, dmChannelId: dm, project: "test", bot: self.id };
+  const reopen = (env: NodeJS.ProcessEnv) => openStore(file, "test", profile, policy(env));
+  const open = () => reopen({ COORDINATOR_GUILDS: "true" });
   const db = open();
 
+  const reports: string[] = [];
   // One T3 conversation. Runs happen one at a time, in order.
   const runs: Run[] = [];
-  const host = { pending: 0, lose: false };
+  const host = { pending: 0, lose: false, answered: 0, submitting: 0, gate: Promise.resolve() };
   const start = () => {
     if (!runs.some(r => r.status === "running")) {
       const queued = runs.find(r => r.status === "queued");
@@ -70,17 +72,23 @@ function setup(t: TestContext, options: { decide?: Decide } = {}) {
     },
   }, async (_, id) => runs.find(r => r.id === id)!.reply, () => {}, { pace: 1, missing: 40 });
   const coordinator = new Coordinator(file, { userId: owner.id, dmChannelId: dm, project: "test", provider: "p",
-    model: "m", compact: true, eventsReady: () => true, turns }, async (args, input) => {
-    assert.deepEqual(args, ["thread", "send", "chat", "-", "--wait", "--json"], "always the one shared conversation");
+    model: "m", compact: true, eventsReady: () => true, turns, report: text => { reports.push(text); } }, async (args, input) => {
+    assert.deepEqual(args, ["thread", "send", "chat", "-", "--json"], "always the one shared conversation");
+    host.submitting++;
+    await host.gate;
+    // The real CLI turns a message into the answer when a question is open.
+    if (host.pending) {
+      host.answered++;
+      return JSON.stringify({ threadId: "chat", requestId: "q", delivery: "answered" });
+    }
     const run = add(input!);
     if (host.lose) throw new Error("Lost contact");
-    await until(() => run.status === "completed");
-    return JSON.stringify({ threadId: "chat", status: "completed", reply: run.reply });
+    return JSON.stringify({ threadId: "chat", runId: run.id, messageId: "m:" + run.id, delivery: "started" });
   });
   db.prepare("INSERT INTO conversation VALUES (?,?,?,?)").run(owner.id, dm, "test", "chat");
 
-  const calls: Call[] = [], notices: string[] = [], reports: string[] = [], replies: string[] = [];
-  const rest = { fail: undefined as (() => unknown) | undefined };
+  const calls: Call[] = [], notices: string[] = [], replies: string[] = [];
+  const rest = { fail: undefined as (() => unknown) | undefined, lost: 0, hold: undefined as Promise<void> | undefined };
   const posted = new Map<string, Partial<GuildEvent>>();
   const request = (method: string) => async (path: string, options?: { body?: unknown }) => {
     calls.push({ method, path, body: options?.body as Call["body"] });
@@ -88,17 +96,23 @@ function setup(t: TestContext, options: { decide?: Decide } = {}) {
     if (error) throw error;
     const id = path.split("/")[4]!;
     if (method === "get") {
+      await rest.hold;
       if (!posted.has(id)) throw Object.assign(new Error(), { status: 404 });
       return posted.get(id);
     }
     if (method === "delete") posted.delete(id);
     if (method !== "post") return {};
-    const message = { id: String(960000000000000000n + BigInt(++next)), channel_id: path.split("/")[2]!, author: astra };
+    // Discord returns the first message again for a repeated nonce.
+    const nonce = (options!.body as { nonce: string }).nonce;
+    const first = [...posted.values()].find(m => (m as { nonce?: string }).nonce === nonce);
+    if (first) return first;
+    const message = { nonce, id: String(960000000000000000n + BigInt(++next)), channel_id: path.split("/")[2]!, author: self };
     posted.set(message.id, message);
+    if (rest.lost-- > 0) throw Object.assign(new Error(), { status: 502 });
     return message;
   };
-  const create = (store = db) => new GuildChat(store, Object.fromEntries(["get", "post", "put", "patch", "delete"].map(m => [m, request(m)])) as never, { owner: owner.id, bot: astra.id,
-    turn: compose => coordinator.serverTurn(compose), idle: () => coordinator.idle(), notify: async text => { notices.push(text); },
+  const create = (store = db) => new GuildChat(store, Object.fromEntries(["get", "post", "put", "patch", "delete"].map(m => [m, request(m)])) as never, { owner: owner.id, bot: self.id,
+    turn: compose => coordinator.serverTurn(compose), ended: (latest, run) => coordinator.serverTurnEnded(latest, run), notify: async text => { notices.push(text); },
     report: text => { reports.push(text); }, decide: options.decide, pace: 5 });
   const chat = create();
   const closers: (() => Promise<unknown>)[] = [];
@@ -111,7 +125,7 @@ function setup(t: TestContext, options: { decide?: Decide } = {}) {
     rmSync(dir, { recursive: true, force: true });
   });
   const seen = (run: Run) => JSON.parse(run.prompt.slice(guidance.length));
-  return { file, db, open, chat, create, coordinator, runs, host, add, finish, calls, posted, closers, rest, notices, reports, replies, seen,
+  return { file, db, open, reopen, chat, create, coordinator, runs, host, add, finish, calls, posted, closers, rest, notices, reports, replies, seen,
     on: () => chat.receive(event(owner, "!guild on")),
     dm: (content: string) => coordinator.receive({ ...event(owner, content), guild_id: undefined, channel_id: dm },
       async text => { replies.push(text); }) };
@@ -236,7 +250,7 @@ test("server messages wait for an idle conversation and can't answer an open que
   assert.doesNotMatch(s.runs[1]!.prompt, /^\[Owner DM/m, "message text can't pose as a DM header");
 });
 
-test("the optional decider only filters messages that aren't addressed to Astra", async t => {
+test("the optional decider only filters messages that aren't addressed to the coordinator", async t => {
   const asked: string[] = [];
   const s = setup(t, { decide: async ({ text }) => { asked.push(text); return text === "maybe"; } });
   await s.on();
@@ -245,7 +259,7 @@ test("the optional decider only filters messages that aren't addressed to Astra"
   await s.chat.receive(event(guest, "feed item", { webhook_id: "1" }));
   await sleep(30);
   assert.deepEqual([asked, s.runs.length], [["lunch?"], 0]);
-  await s.chat.receive(event(guest, "what about you?", { referenced_message: event(astra, "Earlier") }));
+  await s.chat.receive(event(guest, "what about you?", { referenced_message: event(self, "Earlier") }));
   await until(() => s.runs.length === 1);
   assert.deepEqual(asked, ["lunch?"]);
   assert.deepEqual(s.seen(s.runs[0]!).messages.map((m: { text: string }) => m.text), ["lunch?", "feed item", "what about you?"]);
@@ -259,14 +273,15 @@ test("replays, own messages, lost receipts and refusals never cause a second pos
   await s.on();
   const ask = mention("hi");
   for (let i = 0; i < 3; i++) await s.chat.receive(ask);
-  await s.chat.receive(event(astra, "my own words"));
+  await s.chat.receive(event(self, "my own words"));
   await until(() => s.runs.length === 1);
   assert.equal(s.seen(s.runs[0]!).messages.length, 1);
-  let failures = 1;
-  s.rest.fail = () => failures-- > 0 ? Object.assign(new Error(), { status: 502 }) : undefined;
+  s.rest.lost = 1; // Posted, but the receipt never arrives.
   queuePost(s.db, ask.id, "reply", "hello");
   await until(() => s.calls.length === 2);
   assert.equal(s.calls[0]!.body!.nonce, s.calls[1]!.body!.nonce);
+  await until(() => recentPosts(s.db).length === 1);
+  assert.equal(s.posted.size, 1);
   s.rest.fail = () => Object.assign(new Error("private detail"), { status: 403 });
   assert.equal(queuePost(s.db, ask.id, "react", "❤").status, "queued");
   await until(() => s.reports.length === 1);
@@ -275,7 +290,7 @@ test("replays, own messages, lost receipts and refusals never cause a second pos
   assert.deepEqual(s.reports, ["Server chat react not confirmed"]);
 });
 
-test("Astra can edit or delete only its own server replies", async t => {
+test("the coordinator can edit or delete only its own server replies", async t => {
   const s = setup(t);
   await s.on();
   const ask = mention("hi"), chatter = event(guest, "theirs");
@@ -342,8 +357,8 @@ test("a server turn can only list, edit or delete replies in its own channel", a
   const elsewhere = "910000000000000002", otherServer = "900000000000000002";
   await s.chat.receive(event(owner, "!guild on", { guild_id: otherServer }));
   // Three real, tracked replies, all in enabled servers.
-  const asks = [mention("a"), event(guest, "b", { mentions: [astra], channel_id: elsewhere }),
-    event(guest, "c", { mentions: [astra], channel_id: "910000000000000003", guild_id: otherServer })];
+  const asks = [mention("a"), event(guest, "b", { mentions: [self], channel_id: elsewhere }),
+    event(guest, "c", { mentions: [self], channel_id: "910000000000000003", guild_id: otherServer })];
   const ids: string[] = [];
   for (const ask of asks) {
     await s.chat.receive(ask);
@@ -373,17 +388,19 @@ test("a server turn can only list, edit or delete replies in its own channel", a
   await until(() => s.reports.length === 1);
   await sleep(60);
   check(ids[0]!);
-  const second = s.create(s.db);
+  const reopened = s.open(), second = s.create(reopened);
   await sleep(60);
   check(ids[0]!);
   assert.equal(queuePost(s.db, ids[0]!, "edit", "fixed").status, "queued");
-  s.finish(s.runs.at(-1)!, "");
-  await until(() => recentPosts(s.db).length === 3);
-  await second.close();
-
-  // An owner DM isn't tied to a channel.
+  // An owner DM queued behind that run isn't tied to its channel, even though
+  // the conversation never goes idle in between.
   const private_ = s.dm("fix the other one");
   await until(() => s.runs.at(-1)!.prompt.startsWith("[Owner DM"));
+  s.finish(s.runs.at(-2)!, "");
+  assert.equal(s.runs.at(-1)!.status, "running");
+  await until(() => recentPosts(s.db).length === 3);
+  await second.close();
+  reopened.close();
   assert.equal(queuePost(s.db, ids[1]!, "edit", "fixed").status, "queued");
   assert.equal(queuePost(s.db, ids[2]!, "delete").status, "queued");
   s.finish(s.runs.at(-1)!, "Done");
@@ -391,4 +408,114 @@ test("a server turn can only list, edit or delete replies in its own channel", a
   await until(() => s.calls.some(c => c.method === "delete"));
   assert.ok(s.calls.some(c => c.method === "patch" && c.path === "/channels/" + elsewhere + "/messages/" + ids[1]));
   assert.deepEqual(s.replies, ["Done"]);
+});
+
+test("an owner DM can't slip in front of a server message and open a question for it to answer", async t => {
+  const s = setup(t);
+  await s.on();
+  let accept = () => {};
+  s.host.gate = new Promise(done => { accept = done; });
+  await s.chat.receive(mention("yes, do it"));
+  await until(() => s.host.submitting === 1);
+  const private_ = s.dm("PRIVATE question");
+  await sleep(40);
+  assert.equal(s.runs.length, 0, "the DM waits until T3 has the server message");
+  accept();
+  await until(() => s.runs.length === 2);
+  assert.ok(s.runs[0]!.prompt.startsWith("[Server chat"));
+  assert.ok(s.runs[1]!.prompt.startsWith("[Owner DM"));
+  assert.equal(s.host.answered, 0);
+
+  // Server messages also wait for the DM turn and its reply.
+  s.finish(s.runs[0]!, "PUBLIC musing");
+  await s.chat.receive(mention("next"));
+  await sleep(40);
+  assert.equal(s.runs.length, 2);
+  s.finish(s.runs[1]!, "PRIVATE answer");
+  await private_;
+  await until(() => s.runs.length === 3);
+  assert.deepEqual(s.replies, ["PRIVATE answer"]);
+  s.finish(s.runs[2]!, "");
+});
+
+test("off then on doesn't bring back a retry, or an edit that is being checked", async t => {
+  const s = setup(t);
+  await s.on();
+  const ask = mention("hi"), flip = async () => {
+    await s.chat.receive(event(owner, "!guild off"));
+    await s.on();
+  };
+  await s.chat.receive(ask);
+  queuePost(s.db, ask.id, "reply", "hello");
+  await until(() => recentPosts(s.db).length === 1);
+  const id = String(recentPosts(s.db)[0]!.message);
+  for (const run of s.runs) s.finish(run, "");
+
+  const second = mention("again");
+  await s.chat.receive(second);
+  s.rest.fail = () => Object.assign(new Error(), { status: 502 });
+  const before = s.calls.length;
+  queuePost(s.db, second.id, "reply", "cancelled");
+  await until(() => s.calls.length === before + 1);
+  await flip(); // Within the first retry delay.
+  s.rest.fail = undefined;
+  await sleep(60);
+  assert.equal(s.calls.length, before + 1);
+
+  for (const action of ["edit", "delete"] as const) {
+    let release = () => {};
+    s.rest.hold = new Promise(done => { release = done; });
+    for (const run of s.runs) s.finish(run, "");
+    await until(() => recentPosts(s.db).length === 1);
+    const gets = s.calls.length;
+    assert.equal(queuePost(s.db, id, action, action === "edit" ? "cancelled" : null).status, "queued");
+    await until(() => s.calls.length === gets + 1);
+    await flip();
+    release();
+    await sleep(40);
+    assert.equal(s.calls.length, gets + 1);
+  }
+  assert.ok(s.posted.has(id));
+});
+
+test("a leftover tool process can't queue anything once server chat is unavailable", async t => {
+  const s = setup(t);
+  await s.on();
+  const ask = mention("hi");
+  await s.chat.receive(ask);
+  await s.chat.close();
+  assert.equal(queuePost(s.db, ask.id, "reply", "unsent").status, "queued");
+  s.reopen({}).close();
+  assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM guild_outbox").get()!.n, 0);
+  assert.equal(queuePost(s.db, ask.id, "reply", "late").status, "refused");
+  assert.deepEqual(recentPosts(s.db), []);
+});
+
+test("a busy channel can't push out a message addressed to the coordinator", async t => {
+  const s = setup(t);
+  await s.on();
+  const other = s.add("other work"), ask = mention("important");
+  await s.chat.receive(ask);
+  for (let i = 0; i < 30; i++) await s.chat.receive(event(guest, "chatter " + i));
+  s.finish(other, "");
+  await until(() => s.runs.length === 2);
+  const { messages } = s.seen(s.runs[1]!);
+  assert.equal(messages.length, 12);
+  assert.equal(messages[0].id, ask.id);
+  assert.equal(messages[11].text, "chatter 29");
+  s.finish(s.runs[1]!, "");
+});
+
+test("a message answered through the CLI's question path is reported", async t => {
+  const s = setup(t);
+  await s.on();
+  let accept = () => {};
+  s.host.gate = new Promise(done => { accept = done; });
+  await s.chat.receive(mention("yes"));
+  await until(() => s.host.submitting === 1);
+  s.host.pending = 1; // Another T3 client opened a question in the gap.
+  accept();
+  await until(() => s.reports.length === 1);
+  assert.deepEqual(s.reports, ["A server message answered an open T3 question. Check T3."]);
+  s.host.pending = 0;
 });

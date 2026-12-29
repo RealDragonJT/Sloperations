@@ -1,0 +1,70 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test, { type TestContext } from "node:test";
+
+type Entry = { kind: string; intents: number; args: string[] & Record<string, string>; input: string; token: string;
+  method: string; path: string; body: { content: string; message_reference?: { message_id: string } } };
+
+// Runs the real entry point in its own process. See startup-mocks.ts.
+async function run(t: TestContext, extra: NodeJS.ProcessEnv) {
+  const dir = mkdtempSync(join(tmpdir(), "startup-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const name of ["discord", "grant"]) writeFileSync(join(dir, name), "synthetic-" + name);
+  const db = new DatabaseSync(join(dir, "conversation.sqlite"));
+  db.exec("CREATE TABLE conversation (owner TEXT, channel TEXT, project TEXT, thread TEXT, PRIMARY KEY(owner, channel, project))");
+  db.prepare("INSERT INTO conversation VALUES (?,?,?,?)").run("930000000000000001", "950000000000000001", "test", "chat");
+  db.close();
+  const child = spawn(process.execPath, ["--import", "./dist/test/startup-mocks.js", "dist/src/live.js"], { env: {
+    PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+    STATE_DIRECTORY: dir, DISCORD_TOKEN_FILE: join(dir, "discord"), T3_ANSWER_TOKEN_FILE: join(dir, "grant"),
+    DISCORD_OWNER_ID: "930000000000000001", DISCORD_BOT_ID: "920000000000000001", DISCORD_GUILD_ID: "900000000000000001",
+    MACHINE_ALIAS: "test", T3_PORT: "4444", T3_PROJECT: "test", T3_PROVIDER: "p", T3_MODEL: "m",
+    COORDINATOR_TOOLS: "true", COORDINATOR_STEERING: "true", ...extra,
+  } });
+  let out = "";
+  child.stdout.on("data", d => { out += d; });
+  child.stderr.on("data", d => { out += d; });
+  const code = await new Promise(resolve => child.once("close", resolve));
+  const seen = out.split("\n").filter(l => l.startsWith("@")).map(l => JSON.parse(l.slice(1))) as Entry[];
+  return { code, out, seen, posts: seen.filter(s => s.kind === "rest"), sends: seen.filter(s => s.kind === "cli" && s.args[1] === "send") };
+}
+const dms = "/channels/950000000000000001/messages";
+
+test("the real bridge starts with server chat, keeps DMs separate and stops cleanly", { timeout: 40000 }, async t => {
+  const { code, out, seen, posts, sends } = await run(t, { COORDINATOR_GUILDS: "true" });
+  assert.equal(code, 0, out);
+  assert.equal(seen[0]!.intents, 1 | 1 << 9 | 1 << 12 | 1 << 15);
+  assert.deepEqual(posts.map(p => [p.path, p.body.content]), [
+    [dms, "Server chat is on for that server."],
+    ["/channels/910000000000000001/messages", "Public reply"],
+    [dms, "Server chat is off for that server."],
+    [dms, "PRIVATE answer"],
+  ]);
+  assert.equal(sends.length, 1);
+  assert.match(sends[0]!.input, /PUBLIC hello/);
+  assert.doesNotMatch(sends[0]!.input, /PRIVATE|before it is on|after it is off/);
+  // The steering grant carries the owner's DM and nothing from the server.
+  const grants = seen.filter(s => s.kind === "grant");
+  assert.equal(grants.length, 1);
+  assert.equal(grants[0]!.token, "Bearer synthetic-grant");
+  assert.match(grants[0]!.args.message!, /PRIVATE hi/);
+  assert.doesNotMatch(out, /failed|Cannot|Error|unhandled/i);
+});
+
+test("without the setting the real bridge ignores servers and requests no extra intents", { timeout: 40000 }, async t => {
+  const { code, out, seen, posts, sends } = await run(t, {});
+  assert.equal(code, 0, out);
+  assert.equal(seen[0]!.intents, 1 | 1 << 12);
+  assert.deepEqual(posts.map(p => [p.path, p.body.content]), [[dms, "PRIVATE answer"]]);
+  assert.equal(sends.length, 0);
+});
+
+test("server chat refuses to start without its required settings", { timeout: 40000 }, async t => {
+  const { code, seen } = await run(t, { COORDINATOR_GUILDS: "true", COORDINATOR_TOOLS: "false" });
+  assert.equal(code, 1);
+  assert.equal(seen.length, 0);
+});

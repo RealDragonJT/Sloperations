@@ -74,6 +74,8 @@ export function openStore(file: string, project: string, profile?: Profile, sett
         CREATE TABLE IF NOT EXISTS file_jobs (id TEXT PRIMARY KEY, count INTEGER, status TEXT);
         ${guildTables}
       `);
+      // Making server chat unavailable cancels what it hasn't sent.
+      if (!settings.guilds) db.exec("DELETE FROM guild_outbox WHERE sent IS NULL");
       // Also protect upgrades of an existing conversation database.
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation'").get() &&
           db.prepare("SELECT 1 FROM conversation WHERE owner<>? OR channel<>? OR project<>?")

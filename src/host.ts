@@ -8,7 +8,7 @@ export const cli: Cli = (args, input) => new Promise((resolve, reject) => {
   const { HOME, PATH, T3CODE_HOME, XDG_RUNTIME_DIR, LANG } = process.env;
   const child = execFile("t3", args, {
     env: { HOME, PATH, T3CODE_HOME, XDG_RUNTIME_DIR, LANG },
-    timeout: input === undefined ? 30_000 : 900_000,
+    timeout: args.includes("--wait") ? 900_000 : 30_000,
     maxBuffer: 2_000_000,
   }, (error, stdout) => {
     if (error && !(error.code === 2 && input !== undefined)) {
