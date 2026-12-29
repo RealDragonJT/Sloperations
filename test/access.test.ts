@@ -206,6 +206,9 @@ test("another bot wakes the coordinator directly only while the owner allows it"
     assert.deepEqual(s.texts(), ["granted " + i]);
     assert.equal(JSON.parse(s.turns[i]!.slice(guidance.length)).messages[0].from.kind, "bot");
   }
+  await s.say(pal, "", { author, type: 19, referenced_message: mine }); // Only an embed.
+  await until(() => s.turns.length === 4);
+  await s.say(pal, "", { author });
   await all("same ID through a webhook", { webhook_id: "1" });
   await all("another server", { guild_id: other });
   await s.say(pal, "ordinary", { author });
@@ -219,7 +222,7 @@ test("another bot wakes the coordinator directly only while the owner allows it"
   await all("after the revoke");
   s.state.busy = false;
   await sleep(40);
-  assert.equal(s.turns.length, 3);
+  assert.equal(s.turns.length, 4);
 });
 
 test("a revoke drops waiting mentions but not the ordinary messages around them", async t => {
@@ -261,7 +264,7 @@ test("a pushed out ordinary message can't leave a wake behind", async t => {
   assert.equal(s.turns.length, 0);
 });
 
-test("a reply to an unknown message needs wake access, but isn't forced through", async t => {
+test("a reply to an unknown message counts as one to the coordinator", async t => {
   const s = setup(t, "no");
   await s.say(owner, "!guild on");
   const reply = { type: 19, message_reference: { message_id: "960000000000000999" } };
@@ -269,11 +272,41 @@ test("a reply to an unknown message needs wake access, but isn't forced through"
   await s.say(guest, "deleted", { ...reply, referenced_message: null });
   await sleep(30);
   assert.deepEqual([s.decided, s.turns.length], [[], 0]);
-  await s.say(owner, "unclear", reply);
-  await until(() => s.decided.length === 1);
   await s.say(guest, "to a person", { ...reply, referenced_message: { ...mine, author: { id: admin } } });
-  await until(() => s.decided.length === 2);
-  assert.deepEqual(s.decided.at(-1), ["unclear", "to a person"]);
+  await until(() => s.decided.length === 1);
+  await s.say(owner, "unclear", reply);
+  await until(() => s.turns.length === 1);
+  assert.deepEqual([s.texts(), s.decided.length], [["to a person", "unclear"], 1]);
+});
+
+test("a dropped message isn't quoted in someone else's reply", async t => {
+  const s = setup(t);
+  await s.say(owner, "!guild on");
+  const post = "960000000000000999";
+  s.db.prepare("INSERT INTO guild_posts VALUES (?,?,?,'1',1)").run(post, server, lobby);
+  const said = { type: 0, channel_id: lobby, content: "HIDDEN", author: { id: guest } };
+  const reply = (parent: object) => s.say(admin, "reply", { type: 19, referenced_message: { id: "2", ...said, ...parent } });
+  const quotes = () => JSON.parse(s.turns.at(-1)!.slice(guidance.length)).messages.map((m: { replyTo?: { text: string } }) => m.replyTo?.text);
+  s.state.busy = true;
+  await reply(ping);
+  await reply({ mention_roles: [role] });
+  await reply({ type: 19, message_reference: { message_id: post } });
+  await reply({ content: "to the room" });
+  s.state.busy = false;
+  await until(() => s.turns.length === 1);
+  assert.deepEqual(quotes(), [undefined, undefined, undefined, "to the room"]);
+
+  // Quoted while allowed, then revoked before the coordinator saw it.
+  await s.access("grant", guest, "wake");
+  s.state.busy = true;
+  const id = await s.say(guest, "HIDDEN", ping);
+  await reply({ id, ...ping });
+  await sleep(20);
+  await s.access("revoke", guest, "wake");
+  s.state.busy = false;
+  await until(() => s.turns.length === 2);
+  assert.doesNotMatch(s.turns.join(), /HIDDEN/);
+  assert.deepEqual(s.texts(), ["reply"]);
 });
 
 test("a revoke also drops a waiting reply that only later proves to be to the coordinator", async t => {

@@ -28,7 +28,6 @@ type Line = {
 type Room = {
   guild: string; lines: Line[]; timer?: NodeJS.Timeout;
   addressed: Set<string>; // Waiting messages to the coordinator from anyone with wake access.
-  gated: Set<string>; // Waiting messages that needed wake access to get in.
   ordinary: Map<string, boolean>; // Other waiting messages that can wake it, and whether the decider passed them.
 };
 type Options = {
@@ -159,7 +158,9 @@ export class GuildChat {
       this.set(guild, switched === "on");
       return this.options.notify("Server chat is " + switched + " for that server.");
     }
-    if (!this.enabled(guild) || (!event.content.trim() && !event.attachments?.length)) return;
+    if (!this.enabled(guild)) return;
+    // Bots can answer with only an embed.
+    if (!event.content.trim() && !event.attachments?.length && !this.directed(event)) return;
     this.add(event);
   }
 
@@ -175,21 +176,19 @@ export class GuildChat {
   // Every server message enters here, and only here.
   private add(event: GuildEvent) {
     const guild = event.guild_id!;
-    const addressed = this.directed(event);
     // Discord can leave out the message a reply answers. It may be the coordinator's.
-    const gated = addressed || (event.type === 19 && !event.referenced_message);
+    const addressed = this.directed(event) || (event.type === 19 && !event.referenced_message);
     // Without wake access, a message to the coordinator goes no further. It isn't kept as
     // context either, so it can't ride along with another message or sway the decider.
-    if (gated && (event.webhook_id || !allowed(this.db, guild, event.author.id, "wake"))) return;
+    if (addressed && (event.webhook_id || !allowed(this.db, guild, event.author.id, "wake"))) return;
     this.db.prepare("DELETE FROM guild_outbox WHERE sent<?").run(Date.now() - 86400000);
     this.db.prepare("DELETE FROM guild_messages WHERE at<?").run(Date.now() - 86400000);
     if (!this.db.prepare("INSERT OR IGNORE INTO guild_messages VALUES (?,?,?,?)")
       .run(event.id, guild, event.channel_id, Date.now()).changes) return;
 
     let room = this.rooms.get(event.channel_id);
-    if (!room) this.rooms.set(event.channel_id, room = { guild, lines: [], addressed: new Set(), gated: new Set(), ordinary: new Map() });
+    if (!room) this.rooms.set(event.channel_id, room = { guild, lines: [], addressed: new Set(), ordinary: new Map() });
     room.lines.push(this.line(event));
-    if (gated) room.gated.add(event.id);
     if (addressed) room.addressed.add(event.id);
     // A webhook feed is only background. Bots are ordinary participants.
     else if (!event.webhook_id) room.ordinary.set(event.id, false);
@@ -202,14 +201,18 @@ export class GuildChat {
 
   private forget(room: Room, id: string) {
     room.lines = room.lines.filter(line => line.id !== id);
-    for (const ids of [room.addressed, room.gated, room.ordinary]) ids.delete(id);
+    for (const ids of [room.addressed, room.ordinary]) ids.delete(id);
   }
 
-  // Call when someone loses wake access. Forgets their waiting messages that needed it.
+  // Call when someone loses wake access. Forgets their waiting messages to the coordinator, and quotes of them.
   dropRevoked(guild: string, user: string) {
     for (const room of this.rooms.values()) {
       if (room.guild !== guild) continue;
-      for (const { id, from } of room.lines) if (from.id === user && room.gated.has(id)) this.forget(room, id);
+      for (const { id, from } of room.lines) {
+        if (from.id !== user || !room.addressed.has(id)) continue;
+        this.forget(room, id);
+        for (const line of room.lines) if (line.replyTo?.id === id) delete line.replyTo;
+      }
     }
   }
 
@@ -263,7 +266,6 @@ export class GuildChat {
         composed = true;
         room.ordinary.clear();
         room.addressed.clear();
-        room.gated.clear();
         this.db.prepare("INSERT OR REPLACE INTO guild_turn VALUES (1,?,?,?,NULL)").run(room.guild, channel, latest);
         // Only what the coordinator hasn't seen. The conversation already holds the rest.
         return guidance + JSON.stringify({ server: room.guild, channel, you: this.options.bot, messages: room.lines.splice(0) });
@@ -363,7 +365,10 @@ export class GuildChat {
   // The ID and kind come from Discord. Names are only labels and anyone can copy one.
   private line(event: GuildEvent): Line {
     const { id, username, global_name } = event.author;
-    const parent = event.type === 19 ? event.referenced_message : undefined;
+    let parent = event.type === 19 ? event.referenced_message : undefined;
+    // Quoting a message without wake access would let it in after all.
+    if (parent && this.directed({ ...parent, guild_id: event.guild_id }) &&
+        (parent.webhook_id || !allowed(this.db, event.guild_id!, parent.author.id, "wake"))) parent = undefined;
     return {
       id: event.id,
       from: { id, name: cut(event.member?.nick || global_name || username || "unknown", 80), kind: this.kind(event) },
