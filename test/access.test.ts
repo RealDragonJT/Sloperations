@@ -189,6 +189,8 @@ test("a refused summon stays private and reaches nobody", async t => {
   refusals.push(await s.summon("SECRET", { permissions: everything & ~P.SendMessages }));
   refusals.push(await s.summon("SECRET", { channel: thread, permissions: everything & ~P.SendMessagesInThreads }));
   for (const reply of refusals.slice(-2)) assert.match(reply!.content, /can't post/);
+  refusals.push(await s.summon("password: SECRET"));
+  assert.match(refusals.at(-1)!.content, /contains a secret/);
   refusals.push(await s.summon("   "));
   for (const reply of refusals) {
     assert.ok(hidden(reply));
@@ -225,12 +227,19 @@ test("losing access or turning chat off during a summon stops it, a lost receipt
   await s.summon("revoked");
   s.state.during = () => { void s.say(owner, "!guild off"); };
   await s.summon("off", { user: owner });
+  await s.say(owner, "!guild on");
+  s.state.during = () => { void s.say(owner, "!guild off"); void s.say(owner, "!guild on"); };
+  await s.summon("off and on", { user: owner });
+  assert.equal(s.edits.length, 3);
+  // Both at once: Discord's answer is lost and access is gone.
+  setAccess(s.db, server, guest, "wake", true);
+  s.state.during = () => { setAccess(s.db, server, guest, "wake", false); };
+  s.state.lose = true;
+  await s.summon("lost and revoked");
+  assert.equal(s.edits.length, 4);
   s.state.during = () => {};
-  assert.equal(s.edits.length, 2);
   await sleep(30);
   assert.equal(s.turns.length, 0);
-  await s.say(owner, "!guild on");
-  s.state.lose = true;
   await s.summon("still here", { user: owner });
   await until(() => s.turns.length === 1);
 });
@@ -272,9 +281,15 @@ test("commands exist only in servers that are on", async t => {
   await until(() => s.reports.length === 1);
   assert.deepEqual(s.reports, ["Server commands not updated"]);
   assert.equal(s.sets.length, 4);
-  const second = s.create(); // A restart registers what is on.
+  Object.assign(s.state, { failPut: 1 });
+  // Removal keeps failing. A restart finishes it, and registers what is on.
+  await s.say(owner, "!guild off");
   await until(() => s.sets.length === 5);
-  assert.equal(s.sets[4]!.names.length, 2);
+  s.sets.length = 0;
+  s.db.prepare("INSERT INTO guilds VALUES (?,1)").run(other);
+  const second = s.create();
+  await until(() => s.sets.length === 2);
+  assert.deepEqual(s.sets.map(set => [set.path === path, set.names.length]), [[true, 0], [false, 2]]);
   await second.close();
   assert.ok(commands.every(c => c.contexts?.length === 1 && c.contexts[0] === 0), "never in DMs");
 });

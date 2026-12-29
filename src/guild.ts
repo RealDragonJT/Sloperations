@@ -113,13 +113,15 @@ export class GuildChat {
   private sending: { guild: string; abort: AbortController } | undefined;
   private readonly pace: number;
   private registering = Promise.resolve();
+  private switchedOff = new Map<string, number>();
 
   constructor(private db: DatabaseSync, private rest: Pick<REST, "get" | "post" | "put" | "patch" | "delete">, private options: Options) {
     this.pace = options.pace ?? 1000;
     this.poll = setInterval(() => { void this.flush(); }, this.pace);
     // A server turn from before a restart may still be running.
     if (db.prepare("SELECT 1 FROM guild_turn").get()) this.work = this.follow();
-    for (const { guild } of db.prepare(`SELECT guild FROM guilds WHERE ${available}`).all()) this.register(String(guild));
+    // Includes servers that are off, in case removing their commands failed earlier.
+    for (const { guild } of db.prepare("SELECT guild FROM guilds").all()) this.register(String(guild));
   }
 
   // Commands exist only in servers that are on. This replaces the bot's whole set there.
@@ -167,6 +169,9 @@ export class GuildChat {
   // Waiting summons are never dropped to make room, so limit them instead.
   full(channel: string) { return (this.rooms.get(channel)?.summoned.size ?? 0) >= 12; }
 
+  // Changes each time the server is turned off.
+  offs(guild: string) { return this.switchedOff.get(guild) ?? 0; }
+
   private add(event: GuildEvent, summon: boolean) {
     const { bot } = this.options;
     const guild = event.guild_id!;
@@ -202,6 +207,7 @@ export class GuildChat {
     });
     this.register(guild);
     if (on) return;
+    this.switchedOff.set(guild, this.offs(guild) + 1);
     // discord.js can hold a request back for a rate limit. Stop that one too.
     if (this.sending?.guild === guild) this.sending.abort.abort();
     for (const [channel, room] of this.rooms) {

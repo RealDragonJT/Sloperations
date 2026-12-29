@@ -80,6 +80,7 @@ async function play(client: Client) {
   };
   const guest = { id: "930000000000000002", username: "guest" }, me = { id: owner, username: "owner" };
   const mention = { mentions: [{ id: bot }] };
+  let late = () => {};
   const posts = () => seen.filter(s => s.kind === "rest");
   await sleep(300);
   say(guest, "before it is on", mention);
@@ -93,20 +94,26 @@ async function play(client: Client) {
     db.close();
     await until(() => posts().length === 2);
     // The owner summons from a thread. Its echo is an interaction response, not a REST post here.
-    client.emit(Events.InteractionCreate, {
+    const summon = (text: string, wait = 0) => client.emit(Events.InteractionCreate, {
       isChatInputCommand: () => true, commandName: "summon", applicationId: bot, guildId: server, channelId: "910000000000000002",
       user: { id: owner, bot: false, username: "owner", globalName: null }, member: null, channel: { isThread: () => true },
       appPermissions: { has: () => true },
-      options: { getString: () => "SUMMON hello", getAttachment: () => null },
-      reply: async (body: object) => { note("echo", { body }); return { resource: { message: { id: "940000000000000900" } } }; },
+      options: { getString: () => text, getAttachment: () => wait ? { id: "1", name: "x", size: 1, url: "x" } : null },
+      reply: async (body: object) => { note("echo", { body }); await sleep(wait); return { resource: { message: { id: "940000000000000900" } } }; },
+      webhook: { editMessage: async (_id: string, body: object) => { note("edit", { body }); } },
     } as never);
+    late = () => summon("too late", 300);
+    summon("SUMMON hello");
     await until(() => seen.some(s => s.kind === "cli" && String(s.input).includes("SUMMON hello")));
     say(me, "!guild off");
     await until(() => posts().length === 3);
     say(guest, "after it is off", mention);
+    say(me, "!guild on");
+    await until(() => posts().length === 4);
   } else await sleep(2500);
   const before = posts().length;
   say(me, "PRIVATE hi", { guild_id: undefined, channel_id: dm });
   await until(() => posts().length === before + 1);
+  late(); // Still waiting for Discord at shutdown.
   process.emit("SIGTERM");
 }

@@ -2,6 +2,7 @@ import { ApplicationCommandOptionType as Option, ApplicationIntegrationType, Int
   PermissionFlagsBits, type ChatInputCommandInteraction, type RESTPostAPIChatInputApplicationCommandsJSONBody } from "discord.js";
 import type { DatabaseSync } from "node:sqlite";
 import type { GuildChat } from "./guild.js";
+import { sensitive } from "./media.js";
 
 // Extra trust the owner gives one user in one server. It never carries the owner's authority.
 export type Scope = "wake" | "media";
@@ -49,7 +50,7 @@ export const commands: RESTPostAPIChatInputApplicationCommandsJSONBody[] = [
   ] },
 ];
 
-type Context = { db?: DatabaseSync; chat?: Pick<GuildChat, "enabled" | "summon" | "full">; owner: string; bot: string };
+type Context = { db?: DatabaseSync; chat?: Pick<GuildChat, "enabled" | "summon" | "full" | "offs">; owner: string; bot: string };
 
 export async function onCommand(event: ChatInputCommandInteraction, { db, chat, owner, bot }: Context) {
   const guild = event.guildId, channel = event.channelId, user = event.user;
@@ -86,25 +87,28 @@ export async function onCommand(event: ChatInputCommandInteraction, { db, chat, 
   if (!allowed(db, guild, user.id, "wake")) return say("You don't have access to summon the coordinator here.");
   if (file && !allowed(db, guild, user.id, "media")) return say("You don't have access to share media here. Nothing was sent.");
   if (!text) return say("Add a prompt.");
+  if (sensitive(text)) return say("This looks like it contains a secret. Nothing was sent.");
   // Answers are ordinary posts, so check now that one can follow. Only threads can be missing from the cache.
   const needed = PermissionFlagsBits.ViewChannel | PermissionFlagsBits.ReadMessageHistory |
     (event.channel && !event.channel.isThread() ? PermissionFlagsBits.SendMessages : PermissionFlagsBits.SendMessagesInThreads);
   if (!event.appPermissions.has(needed)) return say("I can't post in this channel. Nothing was sent.");
   if (chat.full(channel)) return say("Too many people are waiting here. Try again soon.");
 
+  const offs = chat.offs(guild);
   // Discord hides what was typed into a command. Posting it gives the room
   // context and gives the coordinator a message to reply to.
   // If the receipt is lost, look for the post before giving up.
   const id = await event.reply({ withResponse: true, allowedMentions: { parse: [] }, flags: MessageFlags.SuppressEmbeds,
     content: "<@" + user.id + ">" + (file ? " (with a file)" : "") + "\n>>> " + text })
     .then(response => response.resource?.message?.id, async () => (await event.fetchReply()).id);
-  // Access or the server setting may have changed while Discord answered.
-  const accepted = id && (!file || allowed(db, guild, user.id, "media")) && chat.summon({
+  // Access or the server setting may have changed while Discord answered. Off then on counts too.
+  const accepted = id && chat.offs(guild) === offs && (!file || allowed(db, guild, user.id, "media")) && chat.summon({
     id, type: 0, guild_id: guild, channel_id: channel, content: text,
     author: { id: user.id, username: user.username, global_name: user.globalName },
     member: { nick: event.member && "nickname" in event.member ? event.member.nickname : event.member?.nick },
     ...(file ? { attachments: [{ id: file.id, filename: file.name, size: file.size, url: file.url, ephemeral: true as const,
       ...(file.contentType ? { content_type: file.contentType } : {}) }] } : {}),
   });
-  if (!accepted) await event.editReply({ content: "This couldn't be sent to the coordinator. Try again.", allowedMentions: { parse: [] } });
+  // editReply refuses after a lost receipt, so edit the post directly.
+  if (!accepted) await event.webhook.editMessage("@original", { content: "This couldn't be sent to the coordinator. Try again.", allowedMentions: { parse: [] } });
 }

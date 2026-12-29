@@ -259,10 +259,13 @@ async function start() {
     }
     await coordinator.receive(event, send);
   }
+  const commands = new Set<Promise<void>>();
   client.on(Events.InteractionCreate, event => {
     if (stopping) return;
     if (event.isChatInputCommand()) {
-      void onCommand(event, { db: store, chat, owner: userId, bot: botId }).catch(() => log("Server command failed"));
+      const command = onCommand(event, { db: store, chat, owner: userId, bot: botId })
+        .catch(() => log("Server command failed")).finally(() => commands.delete(command));
+      commands.add(command);
       return;
     }
     void onControl(event, { guildId: guild, botId, ownerId: userId }, bridge, coordinator, send)
@@ -286,7 +289,7 @@ async function start() {
     clearTimeout(routingTimer);
     clearTimeout(deliveryTimer);
     clearTimeout(recoveryTimer);
-    await Promise.all([delivery, recovery, chat?.close()]);
+    await Promise.all([delivery, recovery, chat?.close(), ...commands]);
     store?.close();
     await routing;
     router?.close();
