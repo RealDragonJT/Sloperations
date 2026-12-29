@@ -35,4 +35,8 @@ One SQLite database per environment binds the server, owner and bot. Keep one wo
 
 Discord history is read in message order. Only original owner messages and local replies in mapped posts can give instructions. Forwarded messages, bots and webhook echoes are ignored. Text queues a turn with a stable request ID. A reply to a question targets its exact request. Access denials and uncertain answers require T3. Recheck T3 before repeating an instruction after a credential change or database restore.
 
-The bridge reads the messages view, mirrors web and mobile owner messages, and uses the last provider message of a completed eligible run as its answer. Earlier public updates share one silent message that collapses on completion. The final answer has its own 4,000-character text budget. Large tables include a bounded mobile preview and original Markdown. Very long runs and outages can exceed T3's 50-run metadata window. Review gaps in T3. Discord webhooks have no general exactly-once guarantee. Recovery checks recent bot-owned messages for a matching component ID or file metadata before retrying.
+The bridge reads the messages view, mirrors web and mobile owner messages, and uses the last provider message of a completed eligible run as its answer. Earlier public updates share one silent message that collapses on completion. The final answer has its own 4,000-character text budget.
+
+Compact tables stay inline as copyable monospace text. Each larger table arrives as a single original Markdown attachment, such as `table-1.md`. Discord can render the table directly and lets you view or download the source. Images attached to the original message still arrive separately.
+
+Very long runs and outages can exceed T3's 50-run metadata window. Review gaps in T3. Discord webhooks have no general exactly-once guarantee. Recovery checks recent bot-owned messages for a matching component ID or file metadata before retrying.

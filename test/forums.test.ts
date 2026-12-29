@@ -234,17 +234,40 @@ test("private forum accepts only the bot's managed role, rejects drift", async (
   await assert.rejects(privateForum(api, target, ch.id, ch.name));
 });
 
-test("visibility and formatting exclude noise, redact credentials and preserve code fences", async () => {
+test("visibility and formatting exclude noise, redact credentials and preserve code fences", () => {
   for (const patch of [{ delegated: true }, { hidden: true }, { personal: false }, { title: "Code review" },
     { title: "Provider benchmark" }, { title: "Temporary smoke test" }]) assert.equal(visible(host, { ...row, ...patch }), false);
   const long = split("```js\n" + "const value = '😀';\n".repeat(500) + "```");
   assert.ok(long.length > 1 && long.every(p => p.length <= 4000 && p.startsWith("```js") && p.endsWith("```")));
-  assert.doesNotMatch(JSON.stringify(await formatReply("password=fixture")), /fixture/);
-  assert.match(JSON.stringify(await formatReply("| ID | Value |\n| --- | --- |\n| 1 | two |")), /\x60\x60\x60/);
-  const source = "| Name | Results |\n| --- | --- |\n| parser | " + "wide ".repeat(12) + "|";
-  const part = (await formatReply(source))[0]!;
-  assert.ok("files" in part && part.files[0]!.data.toString() === source && part.files[1]!.contentType === "image/png");
+  assert.doesNotMatch(JSON.stringify(formatReply("password=fixture")), /fixture/);
   assert.match(JSON.stringify(progress(["Done"], 1000, 53000)), /"type":24/);
+});
+
+test("compact tables stay inline and tall tables keep the original Markdown", () => {
+  const compact = "| ID | Value |\n| --- | --- |\n| 1 | two |";
+  assert.deepEqual(formatReply(compact), [{ components: [{ type: 10, content: "```\nID  Value\n1   two\n```" }] }]);
+  const tall = compact + "\n| 2 | café |".repeat(8);
+  assert.deepEqual(formatReply(tall), [
+    { files: [{ name: "table-1.md", contentType: "text/markdown", data: Buffer.from(tall) }] },
+  ]);
+});
+
+test("wide tables send one Markdown file each and preserve the original image attachment", async t => {
+  const f = fixture(), forums = f.open();
+  t.after(() => forums.close());
+  await forums.sync([row]);
+  const wide = "| Field | Example |\n| --- | --- |\n| Export | A long **Markdown** description with an escaped \\| pipe. |";
+  const image = { name: "chart.png", contentType: "image/png", data: Buffer.from([137, 80, 78, 71]) };
+  f.api.files = i => i.position === 2 ? [image] : [];
+  f.items.push(item(1, "Show results", true), item(2, wide + "\nNext\n" + wide));
+  f.run.status = "completed";
+  await forums.sync([{ ...row, updated: 5 }]);
+  assert.deepEqual(f.sent.filter(m => m.who === "codex").map(m => m.part), [
+    { files: [{ name: "table-1.md", contentType: "text/markdown", data: Buffer.from(wide) }] },
+    { components: [{ type: 10, content: "Next" }] },
+    { files: [{ name: "table-2.md", contentType: "text/markdown", data: Buffer.from(wide) }] },
+    { files: [image] },
+  ]);
 });
 
 test("outgoing native files must belong to the exact environment, thread, message and run", t => {

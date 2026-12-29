@@ -207,7 +207,7 @@ export class Forums {
         if (!done || run.status !== "completed") continue;
       } else if (!owner) continue;
       const text = item.text ?? "";
-      const parts = await formatReply(text);
+      const parts = formatReply(text);
       if (safe(text) === text) {
         try {
           for (const file of api.files(item)) parts.push({ files: [file] });
