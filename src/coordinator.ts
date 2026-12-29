@@ -109,7 +109,7 @@ export class Coordinator {
   }
 
   private turn(id: string, input: string | ((timing: string) => Promise<string | undefined>), send: Send,
-               voice?: boolean) {
+               voice = false) {
     if (!this.config.eventsReady()) {
       return send("T3 is still syncing. I didn't start anything. Check !status, then resend your message.");
     }
@@ -170,7 +170,7 @@ export class Coordinator {
       if (result.status !== "completed" || typeof result.reply !== "string" || !result.reply.trim()) {
         throw new Error("No coordinator reply");
       }
-      await send(result.reply, { id, voice: voice === true });
+      await send(result.reply, { id, voice });
     });
     this.queue = result.catch(() => {});
     return result.then(() => following);

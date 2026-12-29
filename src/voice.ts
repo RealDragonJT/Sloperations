@@ -32,46 +32,31 @@ const unspoken = new RegExp([
   /\S@[\w-]+\.\w/, /\b\d{1,3}(?:\.\d{1,3}){3}\b/, /\b\d{3}\)?[ .-]\d{3}[ .-]\d{4}\b/,
   // Card, account and other numbers in groups, but not dates.
   /(?<![\w-])(?!\d{4}-\d\d-\d\d\b)\d{2,}(?:[ -]\d{2,}){2,}/, /(?:\d[ -]){6,}\d/,
-  /\d{9}/, /\b[0-9a-f]{8}-[0-9a-f]{4}-/, /(?=[\w-]*\d)[\w-]{20,}/,
+  /\d{5}/, /\b(?:ids?|numbers?|accounts?|cards?|ssn|extension)\b[^.!?]{0,20}\d/, /\b[0-9a-f]{8}-[0-9a-f]{4}-/, /(?=[\w-]*\d)[\w-]{20,}/,
 ].map(part => part.source).join("|"), "i");
 
 const isVoiceNote = (event: Message) => ((event.flags ?? 0) & 8192) !== 0;
 
-const please = String.raw`^(?:(?:hey|hi|ok|okay|yes|yeah|sure|please|just|now|then|and|so|also|but|actually|astra|can you|could you|will you|would you|can u|i want you to|i'd like you to|i would like you to|you can|go ahead and|try to)[\s,]+)*`;
-const aloud = String.raw`(?:\baloud\b|\bout loud\b|\bby voice\b|\b(?:with|in|using|as|via|use) (?:an? |your )?(?:own |actual |real )?(?:voice|audio|speech)\b(?! ?(?:file|setting|sample|profile|config|clip|track|folder|call|channel|feature|code|library|request))|\b(?:a|your) (?:quick |short )?(?:voice|audio) (?:note|message|memo|reply)\b)`;
-const ending = String.raw`(?:[\s,]+(?:please|now|thanks|thank you|to me|for me|this time|today|astra))*\s*$`;
-// Commands only, with the way of speaking last.
-const requests = new RegExp([
-  please + String.raw`(?:reply|answer|respond|tell|say|read|explain|describe|summari[sz]e|send|give|leave|record|do|use|talk|speak)\b.{0,80}?` + aloud + ending,
-  please + String.raw`(?:with|in) your (?:own )?voice,`,
-  please + String.raw`use your (?:own )?voice` + ending,
-  please + String.raw`(?:speak|talk|sing) (?:to|for) me(?: about\b[^,]*$|` + ending + ")",
-  please + String.raw`(?:let me|can i|could i|may i|i want to|i wanna|i'd like to|i would like to) hear (?:you|your voice|it from you)` + ending,
-].join("|"), "i");
-// Questions about speaking are not requests to speak.
-const about = /\b(?:when|whether|if|why|how to|how you|how do|how does)\b|\b(?:reply|answer|respond|speak|talk|sing)(?:ing|s)\b|\bto (?:reply|answer|respond|speak|talk|say|read|sing|use)\b/i;
-const refusal = /(?:\b(?:no|not|never|without|stop|avoid|skip|disable|instead of|rather than)\b|n't\b).{0,40}\b(?:voice|audio|aloud|out loud|speak(?:ing)?|speech)\b|\b(?:text only|only text|just text|(?:in|as|by|via|with) (?:plain )?text|in writing|(?:type|write) (?:(?:me |us )?(?:back|it|that|this|out)|(?:me |us )?(?:your|the|an?) (?:\w+ )?(?:answer|reply|response))|(?:typed|written) (?:answer|reply|response))\b/i;
-const cancelled = /\b(?:never ?mind|take (?:that|this|it) back|cancel (?:that|this|it)|scratch that|forget (?:that|this|it)|on second thought|changed my mind|(?:don't|dont|do not) (?:do|bother|send)(?: with)? (?:that|this|it))\b/i;
-// A typed request counts only when nothing else in the message could take it back.
-const doubt = /\b(?:no|nope|nah|not|never|dont|without|stop|avoid|skip|cancel|scratch|forget|wait|hold|unless|rather|text|type|typed|writ(?:e|ing|ten))\b|n't\b/i;
+// The only typed requests that count. A whole sentence must match, so talking about voice never does.
+const command = new RegExp("^" +
+  String.raw`(?:(?:hey|hi|ok|okay|yes|yeah|sure|please|just|now|then|and|so|also|but|actually|astra|can you|could you|will you|would you|i want you to|i'd like you to)[\s,]+)*(?:` + [
+  String.raw`(?:reply|answer|respond|speak|(?:say|read|explain|summari[sz]e) (?:it|that|this|your (?:answer|reply))|tell me|answer me|talk to me|read me (?:it|that|this))(?: to me)? (?:out loud|aloud|by voice|(?:in|with|using) (?:your|a)(?: own)? voice|(?:with|in|as) an? (?:voice|audio) (?:note|message|reply))`,
+  String.raw`send(?: me)? an? (?:voice|audio) (?:note|message|reply)`,
+  String.raw`use your(?: own)? voice`,
+  String.raw`(?:speak|talk|sing) to me`,
+  String.raw`(?:let me|can i|could i|i want to|i wanna|i'd like to) hear (?:you|your voice)`,
+].join("|") + String.raw`)(?:[\s,]+(?:please|now|thanks|thank you|instead|this time|astra))*$`, "i");
 
-// true: the owner asked for speech. false: the owner refused it. undefined: neither.
-// Only the owner's own words count, never a file, a quote or the model. When unsure, stay with text.
+// Only the owner's own words count, never a file, a quote or the model. The request must come last,
+// so anything after it keeps the reply as text.
 export function voiceRequest(event: Message) {
-  const own = event.content.replaceAll("’", "'").replace(/^\s*>>>[^]*/m, "\n").replace(/^\s*>.*$/gm, "\n").replace(/```[^]*?(?:```|$)|`[^`]*`|"[^"]*"|“[^”]*”/g, " … ");
-  const note = isVoiceNote(event);
+  const own = event.content.replaceAll("’", "'").replace(/^\s*>>>[^]*/m, "\n…\n").replace(/^\s*>.*$/gm, "\n…\n")
+    .replace(/```[^]*?(?:```|$)|`[^`]*`|"[^"]*"|“[^”]*”/g, " … ");
   const said = own.split(/[.!?;\n]+/).map(sentence => sentence.trim())
-    .filter(sentence => /\w|…/.test(sentence) && !/^(?:thanks|thank you|please|cheers)$/i.test(sentence));
-  const wants = said.map(sentence => requests.test(sentence) && !about.test(sentence));
-  // The request must come last, so nothing after it can take it back in words not known here.
-  const asked = wants.at(-1) === true;
-  const refused = refusal.test(own) || cancelled.test(own) || (wants.includes(true) && doubt.test(own));
-  return { note, allowed: refused ? false : note || asked || undefined };
-}
-
-// One reply covers every DM in its turn. A refusal in any of them wins.
-export function eitherVoice(a: boolean | undefined, b: boolean | undefined) {
-  return a === false || b === false ? false : a || b;
+    .filter(sentence => sentence && !/^(?:thanks|thank you|please|cheers)$/i.test(sentence));
+  // Discord voice notes carry no text.
+  const note = isVoiceNote(event) && !own.trim();
+  return { note, allowed: note || command.test(said.at(-1) ?? "") };
 }
 
 export class VoiceError extends Error {

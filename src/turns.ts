@@ -1,4 +1,3 @@
-import { eitherVoice } from "./voice.js";
 import { ResponseDenied, type Progress, type Sent, type T3 } from "./t3.js";
 
 export type TurnApi = Pick<T3, "queueDM" | "steerDM" | "progress" | "waitRun">;
@@ -8,7 +7,7 @@ type Entry = Sent & {
   queued: string; // Its original run. T3 cancels this when the message is steered.
   cancelled: boolean;
   steered: boolean; // Accepted, but not in any run right now.
-  voice: boolean | undefined;
+  voice: boolean;
   send: (text: string, voice: boolean) => Promise<void>;
   resolve: () => void;
   reject: (error: unknown) => void;
@@ -23,7 +22,7 @@ export class Turns {
   private waiting: Entry[] = [];
   private loop: Promise<void> | undefined;
   private stopping = false;
-  private voice: boolean | undefined; // Whether the DMs answered by the current turn allow speech.
+  private voice = false; // Whether the newest DM answered by the current turn allows speech.
   private readonly pace: number;
   private readonly missing: number;
   deliveredAt = 0;
@@ -43,7 +42,7 @@ export class Turns {
 
   // Queue first, so losing any later race leaves the message as its own turn.
   // Rejects with ResponseDenied only when T3 certainly did not take it.
-  async submit(thread: string, id: string, prompt: string, alone: boolean, voice: boolean | undefined, send: Entry["send"]) {
+  async submit(thread: string, id: string, prompt: string, alone: boolean, voice: boolean, send: Entry["send"]) {
     const sent = await this.queue(thread, id, prompt);
     let entry!: Entry;
     const done = new Promise<void>((resolve, reject) => {
@@ -151,7 +150,7 @@ export class Turns {
       const result = await this.settle(thread, head, run);
       const text = await this.retry(() => this.reply(thread, result));
       if (!text.trim()) throw new Error("No coordinator reply");
-      await head.send(text, this.voice === true);
+      await head.send(text, this.voice);
       this.deliveredAt = Date.now();
       return;
     }
@@ -176,11 +175,10 @@ export class Turns {
 
   private cover(entry: Entry, error?: Error) {
     this.waiting.splice(this.waiting.indexOf(entry), 1);
+    // Followers are covered in order, so the newest one decides.
+    this.voice = entry.voice && !error;
     if (error) entry.reject(error);
-    else {
-      this.voice = eitherVoice(this.voice, entry.voice);
-      entry.resolve();
-    }
+    else entry.resolve();
   }
 
   // After the run ends, only messages it actually read share its reply.

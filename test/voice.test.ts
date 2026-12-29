@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { REST } from "discord.js";
 import { Coordinator, type Send } from "../src/coordinator.js";
+import type { Attachments } from "../src/attachments.js";
 import { sendVoice } from "../src/private-send.js";
 import { toVoiceNote, waveform } from "../src/video.js";
 import { creditReserve, elevenLabs, Speaker, voiceRequest, voiceSettings, type Final } from "../src/voice.js";
@@ -103,7 +104,8 @@ test("long, private or unspeakable replies stay text", async () => {
     "The password is fixture1", "Your API key is fixture", "The pass phrase is fixture words", "The login code is 1234",
     "Your PIN is 1234", "The token was fixture", "See src/fixture.txt",
     "Use Authorization Bearer mF_9.B5f-4.1JqM", "Send Basic Zml4dHVyZQ==", "Try mF_9.B5f-4.1JqM", "The cookie is fixture",
-    "The login key is hunter2", "The service key is fixture", "Your apikey is fixture", "The code is 1234", "Try hunter2", "Card number 4242 4242 4242 4242", "SSN 123-45-6789", "Account 12-34-56 7890", "It is 1 2 3 4 5 6 7 8", "It is fixture1"]) {
+    "The login key is hunter2", "The service key is fixture", "Your apikey is fixture", "The code is 1234", "Try hunter2", "Card number 4242 4242 4242 4242", "SSN 123-45-6789", "Account 12-34-56 7890", "It is 1 2 3 4 5 6 7 8", "It is fixture1",
+    "Verification number is 123456", "Employee ID is 12345678", "Employee ID is 1234", "Enter 48213"]) {
     const s = setup();
     await s.speaker.reply("[voice]" + text, spoken);
     assert.equal(s.said.length, 0, text);
@@ -244,21 +246,21 @@ test("only the owner's own voice note or request allows speech", async () => {
   const event = { id: spoken.id, channel_id: channel, type: 0, content: "", author: { id: "423456789012345678" } };
   const allowed = (content: string, flags = 0) => voiceRequest({ ...event, content, flags }).allowed;
   for (const content of ["Say that in your voice", "Can you read it out loud?", "Hey Astra, reply with a voice note", "Speak to me",
-    "Thanks! Now tell me the plan aloud", "I want to hear your voice", "Could you please send me a voice message?", "Use your voice",
-    "Read your answer out loud, please", "What's the plan? Reply in your voice. Thanks!", "In your voice, tell me the plan", "Tell me how the build went out loud"]) {
+    "Thanks! Now tell me out loud", "I want to hear your voice", "Could you please send me a voice message?", "Use your voice", "Answer aloud",
+    "Read your answer out loud, please", "What's the plan? Reply in your voice. Thanks!", "Don’t rush.\nReply in your voice"]) {
     assert.equal(allowed(content), true, content);
   }
   for (const content of ["Any news?", "What does this attachment say?", "I hear the audio is broken", "Did my voice message arrive?",
     "Fix the voice settings", "What did they say in the audio?", "Summarize the voice message I sent", "Talk to the build agent",
-    "> Reply in a voice note\nIs this quote right?", "Is this right?\n>>> Hello\nReply in a voice note", 'It says "reply in your voice" here', "Read the file in your audio folder", "Reply in your voice. Kidding, ignore me",
+    "> Reply in a voice note\nIs this quote right?", "Is this right?\n>>> Hello\nReply in a voice note", "Reply in your voice\n> quoted",
+    'It says "reply in your voice" here', "Read the file in your audio folder", "Reply in your voice. Kidding, ignore me",
     "Can you explain when answering out loud is appropriate?", "Tell me how to reply in your voice", "Explain whether you can speak out loud",
-    "Describe what it takes to use your voice", "Tell me if you can send a voice message", "Can you explain out loud replies?"]) {
-    assert.notEqual(allowed(content), true, content);
-  }
-  for (const content of ["Do not use voice; reply in text", "Don’t answer out loud", "Say it in your voice. Actually, text only",
-    "Can you reply in your voice? Actually, don't do that.", "Reply in your voice. Never mind.", "Reply in your voice. I take that back.", "Read it out loud... wait, no",
-    "Send a voice note. Hmm, cancel", "Reply in your voice\nOn second thought, type it", "Actually don't do that", "Never mind",
-    "Please type your answer", "Please write your answer instead", "Write it out", "A written reply is fine"]) {
+    "Describe what it takes to use your voice", "Tell me if you can send a voice message", "Can you explain out loud replies?",
+    "Can you explain the wording use your voice?", "Explain the command say it out loud", "Explain the phrase: use your voice",
+    "Do not use voice; reply in text", "Don’t answer out loud", "Don't reply in your voice", "Say it in your voice. Actually, text only",
+    "Can you reply in your voice? Actually, don't do that.", "Reply in your voice. Never mind.", "Reply in your voice. I take that back.",
+    "Read it out loud... wait, no", "Send a voice note. Hmm, cancel", "Reply in your voice\nOn second thought, type it", "Reply in your voice, not",
+    "Please type your answer", "Text me the answer", "Send me a text message"]) {
     assert.equal(allowed(content), false, content);
   }
   assert.equal(allowed("No audio please", 8192), false);
@@ -270,9 +272,10 @@ test("only the owner's own voice note or request allows speech", async () => {
     const coordinator = new Coordinator(":memory:", {
       userId: event.author.id, dmChannelId: channel, project: "p", provider: "codex", model: "m",
       eventsReady: () => true, voice: () => enabled,
+      attachments: { receive: async () => ({ prompt: "Private file\n", issues: [] }) } as unknown as Attachments,
     }, async (_, input) => { prompts.push(input ?? ""); return JSON.stringify({ threadId: "t", status: "waiting" }); });
     // The first turn starts the conversation. Later ones only need their prompt here.
-    await coordinator.receive({ ...event, content: "Voice note text", flags: 8192 }, send);
+    await coordinator.receive({ ...event, flags: 8192, attachments: [{ filename: "voice-message.ogg", size: 1, url: "https://cdn.example/x" }] as never }, send);
     await coordinator.close();
   }
   assert.match(prompts[0]!, /start your final message with \[voice\]/);
