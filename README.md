@@ -34,13 +34,16 @@ Use a dedicated bot and a dedicated T3 project for the coordinator. The account 
 | `MACHINE_ALIAS`, `T3_PORT` | Stable machine label and local server port |
 | `T3_PROJECT` | ID of the dedicated T3 project |
 | `T3_PROVIDER`, `T3_MODEL` | Installed provider instance ID and model ID |
-| `T3_ANSWER_TOKEN_FILE` | Optional protected file with a dedicated MCP access token for the same local T3 host. Used only for submitting question answers. |
+| `T3_ANSWER_TOKEN_FILE` | Optional protected file with a dedicated MCP access token for the same local T3 host. Used for submitting question answers and, with `COORDINATOR_STEERING`, for owner DMs to the one coordinator conversation. |
+| `COORDINATOR_STEERING` | Optional. Set to `true` with `T3_ANSWER_TOKEN_FILE` to let follow-up DMs join the DM turn they follow. |
 | `DISCOVER_FLEET` | Optional. Set to `true` with a private server layout and fleet configuration to discover direct T3 links and projects. |
 | `SHARE_QUESTIONS` | Optional. Set to `true` only if the owner can receive questions from every local project in Discord. |
 
 DM `!status` to check connectivity without running a model. New instructions wait for the first successful sync. If you message the bot before then, it asks you to resend once connected and never queues the original instruction. A new text DM starts or resumes one persistent conversation. Use Discord's Reply action on a question to answer it. Quoted replies never start a new conversation. Private file support is optional. Standalone audio is unsupported.
 
-**Trust boundary.** Anyone controlling the configured Discord account can give instructions to a real agent with the project's permissions. Protect that account, restrict the project and set coordinator instructions there. The local adapter issues temporary T3 sessions with orchestration read and operate scopes. It uses the host CLI for chat and sends polling and question requests only to loopback. DMs and replies are retained in Discord and T3. If the first launch loses its receipt, inspect the dedicated project before recovering the conversation mapping. Never blindly replay a task.
+**Follow-up DMs.** By default every DM waits for its own turn. With `COORDINATOR_STEERING=true`, a DM sent while the coordinator is still answering an earlier one joins that turn, in order, and one reply covers them all. The bridge names the exact run, so a DM never joins unrelated work or a question discussion. It queues behind those instead. Each message is queued before it is steered. One that arrives too late therefore keeps its own turn and reply. Follow-ups carry the time they were sent, with a note that they don't answer or approve anything said later. The steering grant can only queue a message to the coordinator conversation and steer a queued message there. If T3 refuses it, DMs queue as before. This state is in memory. After a restart, replies to unfinished turns stay in T3.
+
+**Trust boundary.** Anyone controlling the configured Discord account can give instructions to a real agent with the project's permissions. Protect that account, restrict the project and set coordinator instructions there. The local adapter issues temporary T3 sessions with orchestration read and operate scopes. It uses the host CLI for chat and sends polling, question and steering requests only to loopback. DMs and replies are retained in Discord and T3. If the first launch loses its receipt, inspect the dedicated project before recovering the conversation mapping. Never blindly replay a task.
 
 ## Provision one private Discord server
 

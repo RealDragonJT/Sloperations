@@ -6,8 +6,9 @@ import { Panels } from "./panel.js";
 import { onControl } from "./interactions.js";
 import { Coordinator, isOwnerDM } from "./coordinator.js";
 import { attached, body, type Discord, type Message } from "./discord.js";
-import { cli, localMcp } from "./host.js";
+import { cli, finalReply, localMcp } from "./host.js";
 import { T3 } from "./t3.js";
+import { Turns } from "./turns.js";
 import { publisher } from "./publish.js";
 import { machines, Router } from "./routing.js";
 import { Fleet } from "./fleet.js";
@@ -42,9 +43,12 @@ async function start() {
   const machine = setting("MACHINE_ALIAS");
   const grant = process.env.T3_ANSWER_TOKEN_FILE;
   const checkChat = process.env.COORDINATOR_T3_ACTIVITY === "true";
+  const steering = process.env.COORDINATOR_STEERING === "true";
+  if (steering && !grant) throw new Error("Steering needs T3_ANSWER_TOKEN_FILE");
   const activityThread = () => coordinator.threadId();
   const call = localMcp(Number(setting("T3_PORT")), cli, fetch,
-    grant ? readFileSync(grant, "utf8").trim() : undefined, checkChat ? activityThread : undefined);
+    grant ? readFileSync(grant, "utf8").trim() : undefined, checkChat ? activityThread : undefined,
+    steering ? activityThread : undefined);
   const t3 = new T3(call);
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.DirectMessages],
@@ -86,6 +90,7 @@ async function start() {
     report: log,
     compact: !!store,
     eventsReady: () => initialized,
+    turns: steering ? new Turns(t3, finalReply(cli), log) : undefined,
     ...owner, project, provider: setting("T3_PROVIDER"), model: setting("T3_MODEL"),
   }, cli);
   const probe = store && checkChat ? activityProbe(store, t3, activityThread, project) : undefined;

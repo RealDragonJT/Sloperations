@@ -19,6 +19,14 @@ export type Call = (method: "events/poll" | "tools/call", params: object) => Pro
 export const metadataOnly = { runLimit: 50, afterPosition: 2147483647, limit: 1, maxCharsPerItem: 1 } as const;
 export const activityPage = { view: "messages", limit: 25, maxCharsPerItem: 1, runLimit: 25 } as const;
 
+export type Sent = { messageId: string; runId: string };
+export type Progress = {
+  active: string | undefined;
+  pending: number;
+  runs: Map<string, { ordinal: number; status: string }>;
+  messages: Map<string, { runId: string; read: boolean }>;
+};
+
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -133,6 +141,61 @@ export class T3 {
       if (Number.isFinite(at) && updated <= now && requested <= now && at > (latest ?? 0)) latest = at;
     }
     return latest;
+  }
+
+  // Always a new turn. It can never answer a pending question.
+  async queueDM(threadId: string, id: string, message: string): Promise<Sent> {
+    const data = await this.tool("t3_thread_send", { threadId, message, mode: "queue", clientRequestId: id });
+    if (!record(data) || data.threadId !== threadId || !nonempty(data.messageId) || !nonempty(data.runId)) {
+      throw new Error("Invalid send receipt");
+    }
+    return { messageId: data.messageId, runId: data.runId };
+  }
+
+  async steerDM(threadId: string, queuedRunId: string, targetRunId: string) {
+    await this.tool("t3_queue", { action: "promote_to_steer", threadId, queuedRunId, targetRunId });
+  }
+
+  // Reads the newest page, then older ones only while a sought message is missing.
+  async progress(threadId: string, seek: readonly string[] = []): Promise<Progress> {
+    const read = async (beforePosition?: number) => {
+      const data = await this.tool("t3_thread_read", { threadId, ...activityPage,
+        ...(beforePosition === undefined ? {} : { beforePosition }) });
+      if (!record(data) || !record(data.thread) || data.thread.threadId !== threadId || data.thread.movedTo ||
+          typeof data.thread.pendingRequestCount !== "number" ||
+          !Array.isArray(data.items) || !Array.isArray(data.recentRuns)) throw new Error("Invalid progress page");
+      for (const item of data.items) {
+        if (!record(item) || item.type !== "user_message" || !nonempty(item.messageId) || !nonempty(item.runId)) continue;
+        if (!messages.has(item.messageId)) {
+          messages.set(item.messageId, { runId: item.runId, read: item.status === "completed" });
+        }
+      }
+      return { thread: data.thread, runs: data.recentRuns, earlier: data.earlierPosition };
+    };
+    const runs: Progress["runs"] = new Map(), messages: Progress["messages"] = new Map();
+    const first = await read();
+    for (const run of first.runs) {
+      if (!record(run) || !nonempty(run.runId) || !nonempty(run.status) || typeof run.ordinal !== "number") {
+        throw new Error("Invalid run");
+      }
+      runs.set(run.runId, { ordinal: run.ordinal, status: run.status });
+    }
+    let { earlier } = first;
+    for (let page = 1; page < 12 && typeof earlier === "number" && earlier > 0 && seek.some(id => !messages.has(id)); page++) {
+      ({ earlier } = await read(earlier));
+    }
+    const active = first.thread.activeRunId;
+    return { active: nonempty(active) ? active : undefined, pending: Number(first.thread.pendingRequestCount), runs, messages };
+  }
+
+  async waitRun(threadId: string, runId: string, timeoutMs: number, settled = false) {
+    const data = await this.tool("t3_thread_wait", { threadId, runId, timeoutMs,
+      ...(settled ? { untilDelegatedWorkSettled: true } : {}) });
+    if (!record(data) || data.threadId !== threadId || typeof data.timedOut !== "boolean" || !nonempty(data.status)) {
+      throw new Error("Invalid wait result");
+    }
+    return { timedOut: data.timedOut, status: data.status, runId: nonempty(data.runId) ? data.runId : runId,
+      resultRunId: record(data.resultRun) && nonempty(data.resultRun.runId) ? data.resultRun.runId : undefined };
   }
 
   async links() {
