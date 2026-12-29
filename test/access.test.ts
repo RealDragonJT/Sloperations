@@ -303,19 +303,27 @@ test("a dropped message isn't quoted in someone else's reply", async t => {
   s.state.busy = true;
   const id = await s.say(guest, "HIDDEN", ping);
   for (const parent of [denied, edited, id]) await reply({ id: parent, ...ping });
-  await s.say(owner, "quotes it", { type: 19, referenced_message: { id, ...said, ...ping }, ...ping });
-  for (let i = 0; i < 23; i++) await s.say(owner, "more", ping);
   await s.access("revoke", guest, "wake");
   await s.access("grant", guest, "wake");
   await reply({ id, ...ping });
-  await s.chat.receive({ id, guild_id: server, ...said, ...ping }); // Discord repeats it.
   s.state.busy = false;
   await until(() => s.turns.length === 3);
+  assert.deepEqual([s.texts(), quotes()], [Array(4).fill("reply"), Array(4).fill(undefined)]);
+
+  s.state.busy = true;
+  const early = await s.say(guest, "HIDDEN", ping);
+  await s.say(owner, "quotes it", { type: 19, referenced_message: { id: early, ...said, ...ping }, ...ping });
+  for (let i = 0; i < 23; i++) await s.say(owner, "more", ping);
+  await s.access("revoke", guest, "wake");
+  await s.access("grant", guest, "wake");
+  for (const repeated of [id, early]) await s.chat.receive({ id: repeated, guild_id: server, ...said, ...ping }); // Discord repeats them.
+  s.state.busy = false;
+  await until(() => s.turns.length === 4);
   await sleep(30);
-  assert.equal(s.turns.length, 3);
+  assert.equal(s.turns.length, 4);
   assert.doesNotMatch(s.turns.join(), /HIDDEN/);
-  const { messages } = JSON.parse(s.turns[2]!.slice(guidance.length));
-  assert.deepEqual(messages[0].replyTo, { id, from: guest }, "the ID still says what it answers");
+  const { messages } = JSON.parse(s.turns[3]!.slice(guidance.length));
+  assert.deepEqual(messages[0].replyTo, { id: early, from: guest }, "the ID still says what it answers");
 });
 
 test("a revoke also drops a waiting reply that only later proves to be to the coordinator", async t => {
