@@ -164,20 +164,20 @@ export class GuildChat {
     this.add(event);
   }
 
-  // A mention, a role ping or a reply.
+  // A mention, a role ping or a reply. Discord can leave out the message a reply answers,
+  // and always does for a quoted reply. It may be the coordinator's, so that counts too.
   private directed(event: GuildEvent) {
     const { bot, role } = this.options;
+    if (event.type === 19 && !event.referenced_message) return true;
     const mine = role?.(event.guild_id!);
     return !!event.mentions?.some(user => user.id === bot) || event.referenced_message?.author.id === bot ||
-      (!!mine && !!event.mention_roles?.includes(mine)) || (event.type === 19 &&
-        !!this.db.prepare("SELECT 1 FROM guild_posts WHERE message=?").get(event.message_reference?.message_id ?? ""));
+      (!!mine && !!event.mention_roles?.includes(mine));
   }
 
   // Every server message enters here, and only here.
   private add(event: GuildEvent) {
     const guild = event.guild_id!;
-    // Discord can leave out the message a reply answers. It may be the coordinator's.
-    const addressed = this.directed(event) || (event.type === 19 && !event.referenced_message);
+    const addressed = this.directed(event);
     // Without wake access, a message to the coordinator goes no further. It isn't kept as
     // context either, so it can't ride along with another message or sway the decider.
     if (addressed && (event.webhook_id || !allowed(this.db, guild, event.author.id, "wake"))) return;
@@ -199,7 +199,9 @@ export class GuildChat {
     if (addressed || !event.webhook_id) this.schedule(event.channel_id, room, this.pace * 1.5);
   }
 
+  // Without its row, nothing can quote or answer it either.
   private forget(room: Room, id: string) {
+    this.db.prepare("DELETE FROM guild_messages WHERE message=?").run(id);
     room.lines = room.lines.filter(line => line.id !== id);
     for (const ids of [room.addressed, room.ordinary]) ids.delete(id);
   }
@@ -208,10 +210,9 @@ export class GuildChat {
   dropRevoked(guild: string, user: string) {
     for (const room of this.rooms.values()) {
       if (room.guild !== guild) continue;
-      for (const { id, from } of room.lines) {
-        if (from.id !== user || !room.addressed.has(id)) continue;
-        this.forget(room, id);
-        for (const line of room.lines) if (line.replyTo?.id === id) delete line.replyTo;
+      for (const line of room.lines) {
+        if (line.from.id === user && room.addressed.has(line.id)) this.forget(room, line.id);
+        else if (line.replyTo?.from === user) delete line.replyTo;
       }
     }
   }
@@ -366,9 +367,9 @@ export class GuildChat {
   private line(event: GuildEvent): Line {
     const { id, username, global_name } = event.author;
     let parent = event.type === 19 ? event.referenced_message : undefined;
-    // Quoting a message without wake access would let it in after all.
-    if (parent && this.directed({ ...parent, guild_id: event.guild_id }) &&
-        (parent.webhook_id || !allowed(this.db, event.guild_id!, parent.author.id, "wake"))) parent = undefined;
+    // Quoting a message to the coordinator that never got in would let it in after all.
+    if (parent && parent.author.id !== this.options.bot && this.directed({ ...parent, guild_id: event.guild_id }) &&
+        !this.db.prepare("SELECT 1 FROM guild_messages WHERE message=?").get(parent.id)) parent = undefined;
     return {
       id: event.id,
       from: { id, name: cut(event.member?.nick || global_name || username || "unknown", 80), kind: this.kind(event) },

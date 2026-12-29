@@ -209,6 +209,8 @@ test("another bot wakes the coordinator directly only while the owner allows it"
   await s.say(pal, "", { author, type: 19, referenced_message: mine }); // Only an embed.
   await until(() => s.turns.length === 4);
   await s.say(pal, "", { author });
+  await s.say(pal, "", { author, type: 19 }); // An embed again, and Discord leaves out the parent.
+  await until(() => s.turns.length === 5);
   await all("same ID through a webhook", { webhook_id: "1" });
   await all("another server", { guild_id: other });
   await s.say(pal, "ordinary", { author });
@@ -222,7 +224,7 @@ test("another bot wakes the coordinator directly only while the owner allows it"
   await all("after the revoke");
   s.state.busy = false;
   await sleep(40);
-  assert.equal(s.turns.length, 4);
+  assert.equal(s.turns.length, 5);
 });
 
 test("a revoke drops waiting mentions but not the ordinary messages around them", async t => {
@@ -282,31 +284,51 @@ test("a reply to an unknown message counts as one to the coordinator", async t =
 test("a dropped message isn't quoted in someone else's reply", async t => {
   const s = setup(t);
   await s.say(owner, "!guild on");
-  const post = "960000000000000999";
-  s.db.prepare("INSERT INTO guild_posts VALUES (?,?,?,'1',1)").run(post, server, lobby);
   const said = { type: 0, channel_id: lobby, content: "HIDDEN", author: { id: guest } };
   const reply = (parent: object) => s.say(admin, "reply", { type: 19, referenced_message: { id: "2", ...said, ...parent } });
   const quotes = () => JSON.parse(s.turns.at(-1)!.slice(guidance.length)).messages.map((m: { replyTo?: { text: string } }) => m.replyTo?.text);
   s.state.busy = true;
   await reply(ping);
   await reply({ mention_roles: [role] });
-  await reply({ type: 19, message_reference: { message_id: post } });
+  await reply({ type: 19, message_reference: { message_id: "3" } }); // Discord never says whose message a quoted reply answers.
   await reply({ content: "to the room" });
   s.state.busy = false;
   await until(() => s.turns.length === 1);
   assert.deepEqual(quotes(), [undefined, undefined, undefined, "to the room"]);
 
-  // Quoted while allowed, then revoked before the coordinator saw it.
+  // Between people, a reply the coordinator saw is quoted as before.
+  const seen = await s.say(guest, "HIDDEN", { type: 19, referenced_message: { ...mine, author: { id: admin } } });
+  await reply({ id: seen, type: 19 });
+  await until(() => s.turns.length === 2);
+  assert.deepEqual(quotes(), [undefined, "HIDDEN"].map((q, i) => i ? q : "Earlier"));
+
+  // A later grant doesn't open up a message that was dropped, denied or revoked.
+  const denied = await s.say(guest, "HIDDEN", ping);
   await s.access("grant", guest, "wake");
   s.state.busy = true;
+  await reply({ id: denied, ...ping });
   const id = await s.say(guest, "HIDDEN", ping);
   await reply({ id, ...ping });
-  await sleep(20);
+  assert.equal(queuePost(s.db, id, "react", "👍").status, "queued");
+  await s.access("revoke", guest, "wake");
+  assert.equal(queuePost(s.db, id, "reply", "x").status, "refused");
+  await s.access("grant", guest, "wake");
+  await reply({ id, ...ping });
+  s.state.busy = false;
+  await until(() => s.turns.length === 3);
+  assert.deepEqual(quotes(), [undefined, undefined, undefined]);
+  assert.deepEqual(s.texts(), ["reply", "reply", "reply"]);
+
+  // The quoted message was pushed out before the revoke.
+  s.state.busy = true;
+  const early = await s.say(guest, "HIDDEN", ping);
+  await s.say(owner, "quotes it", { type: 19, referenced_message: { id: early, ...said, ...ping }, ...ping });
+  for (let i = 0; i < 23; i++) await s.say(owner, "more", ping);
   await s.access("revoke", guest, "wake");
   s.state.busy = false;
-  await until(() => s.turns.length === 2);
-  assert.doesNotMatch(s.turns.join(), /HIDDEN/);
-  assert.deepEqual(s.texts(), ["reply"]);
+  await until(() => s.turns.length === 4);
+  assert.equal(s.texts()[0], "quotes it");
+  assert.doesNotMatch(s.turns[3]!, /HIDDEN/);
 });
 
 test("a revoke also drops a waiting reply that only later proves to be to the coordinator", async t => {
