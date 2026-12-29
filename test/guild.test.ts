@@ -538,6 +538,10 @@ test("a server message T3 never accepted doesn't limit the owner DM waiting behi
   fail();
   await until(() => s.runs.length === 1);
   assert.ok(s.runs[0]!.prompt.startsWith("[Owner DM"));
+  // Checked directly too, since recovery can also finish before the DM starts.
+  await until(() => s.runs[0]!.prompt.includes("fix both") && s.coordinator.threadId() === "chat");
+  await sleep(10);
+  assert.equal(await s.coordinator.serverTurnEnded(0, null), true);
   await until(() => recentPosts(s.db).length === 2);
   assert.equal(s.runs[0]!.status, "running", "freed while the DM is still being answered");
   s.finish(s.runs[0]!, "Done");
