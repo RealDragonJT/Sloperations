@@ -582,3 +582,29 @@ test("off also stops a request discord.js is holding for a rate limit", async t 
     assert.equal(bodies.length, off ? 1 : 2, "discord.js would otherwise send it later");
   }
 });
+
+test("a cancelled last attempt leaves a new request for the same message alone", async t => {
+  const s = setup(t);
+  await s.on();
+  const ask = mention("hi");
+  await s.chat.receive(ask);
+  queuePost(s.db, ask.id, "reply", "hello");
+  await until(() => recentPosts(s.db).length === 1);
+  const id = String(recentPosts(s.db)[0]!.message);
+  for (const run of s.runs) s.finish(run, "");
+  let failures = 2, release = () => {};
+  s.rest.fail = () => failures-- > 0 ? Object.assign(new Error(), { status: 502 }) : undefined;
+  const before = s.calls.length;
+  queuePost(s.db, id, "delete");
+  await until(() => s.calls.length === before + 2);
+  s.rest.hold = new Promise((_, fail) => { release = () => fail(new Error("aborted")); });
+  s.rest.hold.catch(() => {});
+  await until(() => s.calls.length === before + 3);
+  await s.chat.receive(event(owner, "!guild off"));
+  await s.on();
+  assert.equal(queuePost(s.db, id, "delete").status, "queued");
+  release();
+  s.rest.hold = undefined;
+  await until(() => !s.posted.has(id));
+  assert.deepEqual(s.reports, []);
+});

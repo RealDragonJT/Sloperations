@@ -238,6 +238,7 @@ export class GuildChat {
         this.sending = { guild: row.guild, abort: new AbortController() };
         try { await this.act(row, live, this.sending.abort.signal); break; }
         catch (error) {
+          if (!live()) break; // Cancelled on purpose. The same action may be queued anew.
           const status = Number((error as { status?: number }).status);
           if (attempt === 2 || (status >= 400 && status < 500 && status !== 408)) {
             // Never include the error or the text. Either could repeat a message.
