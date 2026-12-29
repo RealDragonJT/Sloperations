@@ -447,7 +447,7 @@ export class GuildChat {
         }
       }
       if (row.action === "reply") {
-        this.options.attachments?.discard(job(row.id));
+        this.cleanup(() => this.options.attachments?.discard(job(row.id)));
         this.db.prepare("DELETE FROM guild_uploads WHERE id=?").run(row.id);
       }
     }

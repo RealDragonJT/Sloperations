@@ -399,8 +399,8 @@ test("a revoke or off stops the next download, and one in progress", async t => 
     else await s.chat.receive(event(owner, "!guild off"));
     go();
     await sleep(60);
+    await until(() => !readdirSync(join(s.dir, "private-media")).length);
     assert.equal(s.cdn.urls.length, 1, how);
-    assert.deepEqual(readdirSync(join(s.dir, "private-media")), []);
   }
 });
 
