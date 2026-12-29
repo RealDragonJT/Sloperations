@@ -1,14 +1,17 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { body, type Discord, type Owner } from "./discord.js";
 import { active } from "./activity.js";
 import type { Attachments } from "./attachments.js";
 import { IntakeError } from "./intake.js";
 import { transaction } from "./handoffs.js";
+import { guildTables } from "./guild.js";
 
 export type Profile = Owner & { project: string; bot: string };
 export type Policy = {
   zone: string; quiet?: [number, number]; social: boolean; attachments?: boolean; video?: boolean; nativeVideo?: boolean;
+  guilds?: boolean;
 };
 
 export function policy(env: NodeJS.ProcessEnv): Policy {
@@ -19,11 +22,12 @@ export function policy(env: NodeJS.ProcessEnv): Policy {
   const video = env.COORDINATOR_VIDEO === "true";
   const files = env.COORDINATOR_ATTACHMENTS === "true"
     ? { attachments: true, video, nativeVideo: video && env.COORDINATOR_NATIVE_VIDEO === "true" } : {};
-  if (!hours) return { zone, social, ...files };
+  const guilds = env.COORDINATOR_GUILDS === "true" ? { guilds: true } : {};
+  if (!hours) return { zone, social, ...files, ...guilds };
   if (!/^([01]?\d|2[0-3])-([01]?\d|2[0-3])$/.test(hours)) throw new Error("Invalid quiet hours");
   const [a, b] = hours.split("-").map(Number) as [number, number];
   if (a === b) throw new Error("Invalid quiet hours");
-  return { zone, quiet: [a, b], social, ...files };
+  return { zone, quiet: [a, b], social, ...files, ...guilds };
 }
 
 function quiet(now: number, p: Policy) {
@@ -33,6 +37,27 @@ function quiet(now: number, p: Policy) {
   }).format(now));
   const [a, b] = p.quiet;
   return a < b ? h >= a && h < b : h >= a || h < b;
+}
+
+const binding = (p: Profile) => JSON.stringify([p.project, p.userId, p.dmChannelId, p.bot]);
+
+// Making server chat unavailable stops leftover tool processes and cancels what they queued.
+function withdraw(db: DatabaseSync, key: string) {
+  transaction(db, () => {
+    if (db.prepare("UPDATE profile SET policy=json_remove(policy,'$.guilds') WHERE id=1 AND binding=?").run(key).changes) {
+      db.exec("DELETE FROM guild_outbox WHERE sent IS NULL");
+    }
+  });
+}
+
+// For a bridge started without coordinator tools, which never opens the store.
+export function withdrawGuilds(file: string, profile: Profile) {
+  if (!existsSync(file)) return;
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA busy_timeout=5000");
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guild_outbox'").get()) withdraw(db, binding(profile));
+  } finally { db.close(); }
 }
 
 // The bridge binds its private database once. A project-scoped tool process
@@ -69,16 +94,18 @@ export function openStore(file: string, project: string, profile?: Profile, sett
         CREATE INDEX IF NOT EXISTS notification_pending ON notifications(retry) WHERE sent IS NULL;
         CREATE TABLE IF NOT EXISTS file_progress (id TEXT PRIMARY KEY, confirmed INTEGER, failure TEXT);
         CREATE TABLE IF NOT EXISTS file_jobs (id TEXT PRIMARY KEY, count INTEGER, status TEXT);
+        ${guildTables}
       `);
       // Also protect upgrades of an existing conversation database.
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation'").get() &&
           db.prepare("SELECT 1 FROM conversation WHERE owner<>? OR channel<>? OR project<>?")
             .get(profile.userId, profile.dmChannelId, project)) throw new Error("Conversation mismatch");
       if (!project || project !== profile.project) throw new Error("Wrong project");
-      const key = JSON.stringify([project, profile.userId, profile.dmChannelId, profile.bot]);
+      const key = binding(profile);
       db.prepare("INSERT OR IGNORE INTO profile VALUES (1,?,?)").run(key, JSON.stringify(settings));
       if (!db.prepare("UPDATE profile SET policy=? WHERE id=1 AND binding=?")
         .run(JSON.stringify(settings), key).changes) throw new Error("Wrong owner or bot");
+      if (!settings.guilds) withdraw(db, key);
     }
     const row = db.prepare("SELECT binding FROM profile WHERE id=1").get();
     if (!project || !row || JSON.parse(String(row.binding))[0] !== project) throw new Error("Wrong project");

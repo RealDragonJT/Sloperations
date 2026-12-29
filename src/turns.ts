@@ -19,6 +19,7 @@ const finished = new Set(["completed", "failed", "interrupted", "cancelled", "ro
 // keeps its own queued turn. Runs in memory only.
 export class Turns {
   private waiting: Entry[] = [];
+  private queued = new Set<string>();
   private loop: Promise<void> | undefined;
   private stopping = false;
   private readonly pace: number;
@@ -36,12 +37,29 @@ export class Turns {
   // Read directly. Starting the CLI for each DM can outlast a short turn.
   check(thread: string) { return this.api.progress(thread); }
 
+  // T3 can continue a run under a new ID after a restart. The wait follows it.
+  async ended(thread: string, run: string) {
+    const wait = await this.api.waitRun(thread, run, this.pace);
+    return !wait.timedOut && finished.has(wait.status);
+  }
+
+  owns(run: string) { return this.queued.has(run); }
+
+  // Set only when nothing is running, queued or waiting for an answer.
+  async quiet(thread: string) {
+    const page = await this.api.progress(thread);
+    if (this.active || page.active || page.pending || [...page.runs.values()].some(r => !finished.has(r.status))) return;
+    return { latest: Math.max(0, ...[...page.runs.values()].map(r => r.ordinal)) };
+  }
+
   get active() { return this.loop !== undefined; }
 
   // Queue first, so losing any later race leaves the message as its own turn.
   // Rejects with ResponseDenied only when T3 certainly did not take it.
   async submit(thread: string, id: string, prompt: string, alone: boolean, send: Entry["send"]) {
     const sent = await this.queue(thread, id, prompt);
+    this.queued.add(sent.runId);
+    if (this.queued.size > 100) this.queued.delete(this.queued.values().next().value!);
     let entry!: Entry;
     const done = new Promise<void>((resolve, reject) => {
       entry = { ...sent, queued: sent.runId, alone, cancelled: false, steered: false, send, resolve, reject };

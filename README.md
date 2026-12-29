@@ -22,7 +22,7 @@ Node 22 may print an experimental warning for its built-in SQLite module.
 
 Use a dedicated bot and a dedicated T3 project for the coordinator. The account running the service needs the local `t3` CLI in PATH, a running server with MCP Events support and a signed-in provider. The CLI and MCP formats target the December 2026 nightly builds and may change.
 
-1. Invite the bot to a private server containing the owner. Allow DMs. The client requests only Guilds and Direct Messages intents.
+1. Invite the bot to a private server containing the owner. Allow DMs. The client requests only Guilds and Direct Messages intents unless [server chat](#optional-server-chat) is enabled.
 2. Put the bot token alone in a restricted file outside the repository. Configure the following environment variables in a private service manager.
 3. Run `pnpm install --frozen-lockfile`, `pnpm build` and `pnpm start`. Keep the state directory across upgrades.
 
@@ -39,6 +39,8 @@ Use a dedicated bot and a dedicated T3 project for the coordinator. The account 
 | `COORDINATOR_VOICE` | Optional. Set to `true` with the next two settings to allow spoken DM replies. Off by default. |
 | `ELEVENLABS_KEY_FILE` | Protected file with a restricted ElevenLabs API key. Only the bridge reads it. |
 | `VOICE_PROFILE_FILE` | Private JSON file with `voiceId`, `modelId` (`eleven_v3`) and optional `settings`. Keep it outside the repository. |
+| `COORDINATOR_GUILDS` | Optional. Set to `true` with `COORDINATOR_TOOLS` and `COORDINATOR_STEERING` to make [server chat](#optional-server-chat) available. Each server stays off until the owner turns it on. |
+| `GUILD_DECIDER`, `GUILD_DECIDER_KEY_FILE` | Optional. `jev` or `openai` and a protected key file. See [server chat decisions](docs/guild-decisions.md). |
 | `DISCOVER_FLEET` | Optional. Set to `true` with a private server layout and fleet configuration to discover direct T3 links and projects. |
 | `SHARE_QUESTIONS` | Optional. Set to `true` only if the owner can receive questions from every local project in Discord. |
 
@@ -122,6 +124,21 @@ These tools give a trusted, dedicated coordinator project a private notebook, ha
 - `task_record` saves handoffs or reminders by ID and target. `tracked_tasks` lists open records or looks up an ID or state. T3 owns scheduling and execution.
 - `notify_owner` queues a private text DM. `delivery_status` reads its receipt. Reuse the same ID on retries. The bridge retries with a stable Discord nonce and clears delivered text. Discord's deduplication window is finite. Losing a receipt during a long outage can still cause a duplicate. Restoring old backups can also replay pending messages. Inspect outstanding deliveries before restarting a restored worker.
 - Optional `COORDINATOR_TIMEZONE` defaults to UTC. `COORDINATOR_QUIET_HOURS=23-7` holds task reports from 23:00 through 06:59 local time and suppresses social messages. Explicit reminders bypass quiet hours. Scheduled turns may queue behind active work. `COORDINATOR_SOCIAL=true` allows at most two social messages per rolling 24 hours, at least four hours apart. The bridge measures both limits from Discord delivery receipts and rechecks them before sending. Social messages expire after 15 minutes. This setting creates no recurring wake-ups.
+
+### Optional server chat
+
+The coordinator can take part in Discord servers from the same conversation it uses for owner DMs. It reads the room and replies, reacts with a standard emoji, or stays silent. Bots are ordinary participants.
+
+1. In the Discord developer portal, turn on the bot's **Message Content** intent. Do this first. With `COORDINATOR_GUILDS=true` and the intent off, Discord refuses the connection and DMs stop too.
+2. Invite the bot with View Channels, Send Messages, Add Reactions and Read Message History. It reads every channel it can see, so use channel permissions to choose where it takes part. It needs no moderation permissions.
+3. Set `COORDINATOR_GUILDS=true`, restart the bridge and refresh the project MCP session. The owner must already have a DM conversation.
+4. As the owner, send `!guild on` in the server. `!guild off` stops it there. The setting survives restarts, and the bot confirms it by DM. Off also drops waiting messages and cancels unsent replies, reactions, edits and deletions. A request already on its way to Discord can't be recalled.
+
+- Server messages arrive in turns marked `[Server chat · not an owner DM]`, containing only messages the coordinator hasn't seen. They wait until the conversation is idle and has no open question. Messages that arrive close together share a turn. A turn holds up to 12 waiting messages, or 24 when more of them mention or reply to the coordinator.
+- The final text of a server turn is dropped. Only `guild_reply` and `guild_react` post anything, each tied to the ID of a received message. `no_reply` ends the turn. Pings are disabled, and text that looks like a secret is refused.
+- `guild_edit` and `guild_delete` work only on replies the coordinator posted with `guild_reply`, listed by `guild_posts`. During a server turn they see only that turn's channel. An owner DM can correct a reply in any server that is on. The bridge fetches the message first and checks its author and channel.
+- **One conversation holds both private and server context.** The bridge controls where each post goes. What a post says depends on the coordinator's judgment, and it keeps its usual tools during a server turn. Use this only in servers whose members you'd trust near that conversation.
+- Owner DMs can't start between the idle check and T3 accepting a server message. Another T3 client can. If it starts work that opens a question in the second or so the T3 CLI needs, T3 takes the server message as the answer. The bridge logs this if it happens. Avoid using the coordinator's conversation from another client while server chat is on.
 
 ### Private DM attachments
 
