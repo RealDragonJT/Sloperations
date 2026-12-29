@@ -126,8 +126,8 @@ export class Coordinator {
   }
 
   // A decision or a Discord reply is about one specific message, and a voice note takes
-  // time to fetch. None may answer a question that opened meanwhile. The CLI fallback could hand it to a T3 question that just
-  // opened, so strict turns never use it.
+  // time to fetch. None may answer a question that opened meanwhile, as the CLI would,
+  // so strict turns never fall back to it.
   private turn(id: string, input: string | ((timing: string) => Promise<string | undefined>), send: Send,
                strict?: { alone?: boolean; live?: () => boolean; accepted?: () => void }) {
     if (!this.config.eventsReady()) {
@@ -175,8 +175,8 @@ export class Coordinator {
           this.config.report?.("T3 refused steering. Queueing owner DMs.");
         }
       }
-      // Files take time to arrive, and the CLI would answer a question that opened meanwhile.
-      if (thread && typeof input !== "string" && await asking()) return;
+      // Without steering these use the CLI too, so look again now that the files are here.
+      if (thread && strict && await asking()) return;
       if (!row) this.db.prepare("INSERT INTO conversation VALUES (?, ?, ?, NULL)").run(...key);
       const args = thread
         ? ["thread", "send", String(thread), "-"]
