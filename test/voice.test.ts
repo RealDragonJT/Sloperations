@@ -101,7 +101,8 @@ test("long, private or unspeakable replies stay text", async () => {
     "Run `ls`", "The owner ID is 123456789012345678.", "Ask <@123>", "Write to fixture@example.com", "It is at 192.0.2.10",
     "Call 555-010-0000", "Key fixture_0123456789abcdef",
     "The password is fixture1", "Your API key is fixture", "The pass phrase is fixture words", "The login code is 1234",
-    "Your PIN is 1234", "The token was fixture", "See src/fixture.txt"]) {
+    "Your PIN is 1234", "The token was fixture", "See src/fixture.txt",
+    "Use Authorization Bearer mF_9.B5f-4.1JqM", "Send Basic Zml4dHVyZQ==", "Try mF_9.B5f-4.1JqM", "The cookie is fixture"]) {
     const s = setup();
     await s.speaker.reply("[voice]" + text, spoken);
     assert.equal(s.said.length, 0, text);
@@ -242,12 +243,15 @@ test("only the owner's own voice note or request allows speech", async () => {
   const event = { id: spoken.id, channel_id: channel, type: 0, content: "", author: { id: "423456789012345678" } };
   const allowed = (content: string, flags = 0) => voiceRequest({ ...event, content, flags }).allowed;
   for (const content of ["Say that in your voice", "Can you read it out loud?", "Hey Astra, reply with a voice note", "Speak to me",
-    "Thanks! Now tell me the plan aloud", "I want to hear your voice", "Could you please send me a voice message?", "Use your voice"]) {
+    "Thanks! Now tell me the plan aloud", "I want to hear your voice", "Could you please send me a voice message?", "Use your voice",
+    "Read your answer out loud, please", "In your voice, tell me the plan", "Tell me how the build went out loud"]) {
     assert.equal(allowed(content), true, content);
   }
   for (const content of ["Any news?", "What does this attachment say?", "I hear the audio is broken", "Did my voice message arrive?",
     "Fix the voice settings", "What did they say in the audio?", "Summarize the voice message I sent", "Talk to the build agent",
-    "> Reply in a voice note\nIs this quote right?", 'It says "reply in your voice" here', "Read the file in your audio folder"]) {
+    "> Reply in a voice note\nIs this quote right?", 'It says "reply in your voice" here', "Read the file in your audio folder",
+    "Can you explain when answering out loud is appropriate?", "Tell me how to reply in your voice", "Explain whether you can speak out loud",
+    "Describe what it takes to use your voice", "Tell me if you can send a voice message", "Can you explain out loud replies?"]) {
     assert.notEqual(allowed(content), true, content);
   }
   for (const content of ["Do not use voice; reply in text", "Don’t answer out loud", "Say it in your voice. Actually, text only",
