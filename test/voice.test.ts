@@ -164,7 +164,7 @@ test("voice settings are off by default and validated", () => {
 });
 
 type Reply = Awaited<ReturnType<REST["options"]["makeRequest"]>>;
-function discord(answer: (method: string, count: number) => Response) {
+function discord(answer: (method: string, count: number, nonce: string, url: string) => Response) {
   const posts: { payload: Record<string, any>; file: File }[] = [];
   let gets = 0;
   const rest = new REST({ retries: 0, makeRequest: async (url, init) => {
@@ -173,7 +173,7 @@ function discord(answer: (method: string, count: number) => Response) {
       const form = await new Response(init.body as BodyInit).formData();
       posts.push({ payload: JSON.parse(String(form.get("payload_json"))), file: form.get("files[0]") as File });
     } else gets++;
-    return answer(String(init.method), posts.length) as unknown as Reply;
+    return answer(String(init.method), posts.length, posts[0]!.payload.nonce, url) as unknown as Reply;
   } }).setToken("fixture");
   return { send: sendVoice(rest, channel, bot, 0), posts, gets: () => gets };
 }
@@ -186,7 +186,7 @@ test("a voice message is native, pinned to the owner DM and repeated only with i
   assert.equal(payload.flags, 8192);
   assert.equal(payload.content, undefined);
   assert.equal(payload.enforce_nonce, true);
-  assert.deepEqual(payload.attachments, [{ id: "0", filename: "voice-message.ogg", duration_secs: 1.5, waveform: "AAAA" }]);
+  assert.deepEqual(payload.attachments, [{ id: "0", filename: "voice-" + payload.nonce + ".ogg", duration_secs: 1.5, waveform: "AAAA" }]);
   assert.equal(new Set(flaky.posts.map(p => p.payload.nonce)).size, 1);
   assert.equal(file.type, "audio/ogg");
   assert.deepEqual(Buffer.from(await file.arrayBuffer()), note.data);
@@ -199,13 +199,27 @@ test("a voice message is native, pinned to the owner DM and repeated only with i
 });
 
 test("lost Discord receipts are settled by looking for the message", async () => {
-  const found = { author: { id: bot }, flags: 8192, attachments: [{ size: note.data.length }] };
-  for (const [messages, sent] of [[[found], true], [[], false], [[{ ...found, author: { id: "1" } }], false], [[{ ...found, flags: 0 }], false]] as const) {
-    const lost = discord(method => method === "POST" ? new Response("", { status: 500 }) : Response.json(messages));
+  const other = { id: spoken.id + "0", author: { id: bot }, flags: 8192, attachments: [{ filename: "other.ogg", size: 5 }] };
+  const named = (nonce: string) => ({ ...other, attachments: [{ filename: "voice-" + nonce + ".ogg", size: 9 }] });
+  const lose = (messages: (nonce: string, url: string) => object[]) => discord((method, _, nonce, url) =>
+    method === "POST" ? new Response("", { status: 500 }) : Response.json(messages(nonce, url)));
+  for (const [messages, sent] of [
+    [named, true], [(nonce: string) => ({ ...other, nonce }), true], [() => other, false],
+    [(nonce: string) => ({ ...named(nonce), author: { id: "1" } }), false], [(nonce: string) => ({ ...named(nonce), flags: 0 }), false],
+  ] as const) {
+    const lost = lose(nonce => [messages(nonce)]);
     assert.equal(await lost.send(spoken.id, note), sent);
     assert.equal(lost.posts.length, 3);
     assert.equal(lost.gets(), 1);
   }
+  // Another reply of the same length is not proof, so neither resend nor claim success.
+  await assert.rejects(lose(() => [{ ...other, attachments: [{ filename: "other.ogg", size: note.data.length }] }]).send(spoken.id, note));
+  // A busy DM can push the message past the first page.
+  const last = spoken.id + "99";
+  const busy = lose((nonce, url) => url.includes("after=" + last) ? [named(nonce)]
+    : Array.from({ length: 100 }, (_, i) => ({ id: spoken.id + String(i).padStart(2, "0"), flags: 0 })).reverse());
+  assert.equal(await busy.send(spoken.id, note), true);
+  assert.equal(busy.gets(), 2);
   const dark = discord(() => new Response("", { status: 500 }));
   await assert.rejects(dark.send(spoken.id, note));
 });

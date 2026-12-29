@@ -4,7 +4,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { Discord } from "./discord.js";
 import type { VoiceNote } from "./voice.js";
 
-type Posted = { author?: { id?: string }; flags?: number; attachments?: { size: number }[] };
+type Posted = { id: string; nonce?: string | number; author?: { id?: string }; flags?: number;
+  attachments?: { filename?: string; size: number }[] };
 
 // A native voice message made from bytes in memory. It takes no path, name or destination.
 export function sendVoice(rest: Pick<REST, "post" | "get">, ownerChannel: string, bot: string, pause = 1000) {
@@ -12,7 +13,7 @@ export function sendVoice(rest: Pick<REST, "post" | "get">, ownerChannel: string
   return async (id: string, note: VoiceNote) => {
     if (!/^\d{15,22}$/.test(id)) return false;
     const nonce = createHash("sha256").update(JSON.stringify([ownerChannel, "voice", id])).digest("hex").slice(0, 24);
-    const name = "voice-message.ogg";
+    const name = "voice-" + nonce + ".ogg";
     let unclear = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
@@ -34,8 +35,23 @@ export function sendVoice(rest: Pick<REST, "post" | "get">, ownerChannel: string
       }
     }
     // Every receipt was lost. Look for the message before anything else is sent.
-    const posted = await rest.get(route, { query: new URLSearchParams({ after: id, limit: "50" }) }) as Posted[];
-    return posted.some(m => m.author?.id === bot && ((m.flags ?? 0) & 8192) !== 0 && m.attachments?.[0]?.size === note.data.length);
+    let alike = false;
+    for (let page = 0, after = id; page < 20; page++) {
+      const posted = await rest.get(route, { query: new URLSearchParams({ after, limit: "100" }) }) as Posted[];
+      for (const m of posted) {
+        if (BigInt(m.id) > BigInt(after)) after = m.id;
+        if (m.author?.id !== bot || !((m.flags ?? 0) & 8192)) continue;
+        const file = m.attachments?.[0];
+        if (m.nonce === nonce || file?.filename === name) return true;
+        // Same length without this reply's name proves nothing either way.
+        alike ||= file?.size === note.data.length;
+      }
+      if (posted.length < 100) {
+        if (alike) break;
+        return false;
+      }
+    }
+    throw new Error("Unconfirmed voice reply");
   };
 }
 
