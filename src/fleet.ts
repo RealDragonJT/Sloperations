@@ -25,7 +25,7 @@ export class Fleet {
       const alias = "host-" + createHash("sha256").update(id).digest("hex").slice(0, 10);
       if (aliases.has(alias)) continue;
       aliases.add(alias);
-      next.set(id, { host: { alias, environmentId: id }, api: new T3(this.call, id), automatic: true });
+      next.set(id, { host: { alias, environmentId: id, statusOnly: true }, api: new T3(this.call, id), automatic: true });
     }
     const results = await Promise.allSettled([...next.values()].map(async m => {
       m.host.discovered = await m.api.projects(this.allowed);

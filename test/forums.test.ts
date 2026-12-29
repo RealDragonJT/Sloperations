@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { localMcp } from "../src/host.js";
 import { Forums } from "../src/forums.js";
 import { ForumDiscord, privateForum, type Incoming, type Post } from "../src/forum-discord.js";
 import { formatReply, progress, split, type Part } from "../src/forum-format.js";
@@ -71,7 +72,7 @@ function fixture(path = ":memory:") {
     },
   };
   const open = () => new Forums(path, board, host, { all: true, tokenFile: "unused" }, () => api);
-  return { posts, sent, incoming, calls, items, run, api, open, count: () => starts, lose: (v: boolean) => { lost = v; } };
+  return { board, posts, sent, incoming, calls, items, run, api, open, count: () => starts, lose: (v: boolean) => { lost = v; } };
 }
 
 test("no history, one post, one progress edit, final separately, restart, rename and archive", async t => {
@@ -164,6 +165,44 @@ test("two open forum questions stay bound to their receipts, never fall through 
   assert.deepEqual(machine.answers, [{ format: "JSON" }, { format: "CSV" }]);
   await bridge.close();
   forums.close();
+});
+
+test("recover a lost webhook response after inbound polling passes its marker", async () => {
+  const f = fixture(), forums = f.open();
+  await forums.sync([row]);
+  f.items.push(item(1, "Owner", true), item(2, "Answer"));
+  f.run.status = "completed";
+  const updated = { ...row, updated: row.updated + 1 };
+  const write = f.board.write;
+  f.board.write = async (name, who, part, dest) => {
+    if (!("marker" in dest)) assert.fail();
+    f.incoming.push({ id: "100000000000008", webhook_id: route.webhookId, channel_id: post,
+      author: { id: "webhook", bot: true }, type: 0, content: "", components: [{ id: dest.marker }] });
+    f.board.write = write;
+    throw new Error("lost response");
+  };
+  await assert.rejects(forums.sync([updated]));
+  await forums.sync([updated]);
+  assert.deepEqual(f.sent.map(s => s.message), ["100000000000008", undefined]);
+  forums.close();
+});
+
+test("forum grant refuses other threads, environments, tool activity and steering", async () => {
+  let requests = 0;
+  const call = localMcp(8080, async () => assert.fail(), async (_, init) => {
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer dedicated");
+    requests++;
+    return Response.json({ id: 1, result: { structuredContent: {} } });
+  }, undefined, undefined, undefined, { thread: row.thread, environment: host.environmentId, token: "dedicated" });
+  const send = (args: object, name = "t3_thread_send") => call("tools/call", { name,
+    arguments: { threadId: row.thread, environmentId: host.environmentId, ...args } });
+  await assert.rejects(send({ mode: "steer" }));
+  await assert.rejects(send({ mode: "queue", threadId: "other" }));
+  await assert.rejects(send({ mode: "queue", environmentId: "other" }));
+  await assert.rejects(send({ view: "activity" }, "t3_thread_read"));
+  await assert.rejects(send({ action: "respond" }, "t3_pending_request"));
+  await send({ mode: "queue", message: "go", clientRequestId: "discord-1" });
+  assert.equal(requests, 1);
 });
 
 test("private forum accepts only the bot's managed role, rejects drift", async () => {

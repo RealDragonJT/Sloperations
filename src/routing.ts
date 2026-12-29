@@ -13,6 +13,7 @@ export type Machine = {
   questionChannels?: string[];
   forums?: import("./forums.js").ForumPolicy;
   // Runtime-only routing hints. Never used by question panels.
+  statusOnly?: boolean;
   discovered?: Record<string, string>;
 };
 export type Row = Awaited<ReturnType<T3["threads"]>>["threads"][number];
@@ -29,9 +30,9 @@ export function project(m: Machine, r: Row) {
 }
 
 export function visible(m: Machine, r: Row) {
-  if (r.delegated || r.hidden || !r.title) return false;
+  if (m.statusOnly || r.delegated || r.hidden || !r.title) return false;
   if (m.threads && Object.hasOwn(m.threads, r.thread)) return true;
-  return r.personal && !/\b(benchmarks?|bench|smoke[- ]?test|temporary|temp|automation|automated|subagent|canary|reviewer)\b|^(?:test\b|review\b|\[test\]|code review)|\b(?:pr|code) review\b/i.test(r.title);
+  return r.personal && !/\b(benchmarks?|bench|smoke[- ]?test|temporary|temp|automation|automated|subagent|canary|reviewer)\b|^(?:test\b|review\b|\[test\]|code review|qa\b|sandbox\b)|\b(?:test thread|startup test|round trip test|test ping|scratch thread)\b|\b(?:pr|code) review\b/i.test(r.title);
 }
 
 export function link(environment: string, thread: string) {
@@ -204,12 +205,12 @@ export class Router {
     try {
       for (const row of rows.filter(r => visible(m, r))) {
         const old = previous?.active.find(r => r.thread === row.thread && r.run === row.run);
-        const task = { ...row, slug: project(m, row), since: old?.since ?? row.updated, ...progress?.get(row.thread) };
+        const task = { ...row, title: safe(row.title), model: safe(row.model), slug: project(m, row), since: old?.since ?? row.updated, ...progress?.get(row.thread) };
         if (isActive(row)) active.push(task);
         const known = lookup.get(m.environmentId, row.thread);
         // A failure must survive another complete scan. Never page for a historical failure.
         let status = row.status;
-        if (row.run && row.status === "failed" && previous?.online) {
+        if (row.run && row.status === "failed" && previous && previous.watermark >= 0) {
           if (known?.run === row.run && known.status === "unresolved") {
             status = "unresolved";
             blocked.push(task);

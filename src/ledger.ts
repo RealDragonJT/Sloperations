@@ -50,7 +50,7 @@ export class Ledger {
     return row ? String(row.cursor) : null;
   }
 
-  savePage(machine: string, topic: Topic, page: { events: Input[]; cursor: string; truncated: boolean }) {
+  savePage(machine: string, topic: Topic, page: { events: Input[]; cursor: string | null; truncated: boolean }) {
     const resolved = topic === "thread.input_resolved";
     const insert = this.db.prepare(`
       INSERT INTO tickets (machine, threadId, requestId, kind, nonce, state)
@@ -67,7 +67,9 @@ export class Ledger {
       if (page.truncated) {
         this.db.prepare("INSERT OR IGNORE INTO pending_gaps VALUES (?)").run(machine);
       }
-      this.db.prepare("INSERT OR REPLACE INTO streams VALUES (?, ?, ?)").run(machine, topic, page.cursor);
+      if (page.cursor !== null) {
+        this.db.prepare("INSERT OR REPLACE INTO streams VALUES (?, ?, ?)").run(machine, topic, page.cursor);
+      }
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");

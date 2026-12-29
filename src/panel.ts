@@ -65,13 +65,13 @@ export class Panels {
     } while (cursor !== undefined);
   }
 
-  private async check(address: Address) {
+  private async check(address: Address, closing = false) {
     if (address.guild !== this.target.guildId || !this.machine.questionChannels?.includes(address.name)) {
       throw new Error("Question route disabled");
     }
     if (address.thread) {
       if (!this.forums) throw new Error("Forum unavailable");
-      await this.forums.verify(address.thread, address.name, address.channel);
+      await this.forums.verify(address.thread, address.name, address.channel, closing);
       return address.channel;
     }
     const route = await destination(this.rest, this.target, this.manifest, address.name);
@@ -117,7 +117,7 @@ export class Panels {
   }
 
   async close(t: Ticket, content: string) {
-    const channel = await this.check(JSON.parse(t.panel!));
+    const channel = await this.check(JSON.parse(t.panel!), true);
     try {
       await this.rest.patch(Routes.channelMessage(channel, t.messageId!), {
         body: { content, components: [], allowed_mentions: { parse: [] } },

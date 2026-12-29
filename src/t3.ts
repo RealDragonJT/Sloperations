@@ -48,7 +48,7 @@ function parseInput(topic: Topic, entry: unknown): Input {
 // Only the simple, unambiguous subset of the question schema is answerable.
 function simpleQuestion(questions: unknown[]): Question | null {
   const q = questions[0];
-  if (questions.length !== 1 || !record(q) || !nonempty(q.id) ||
+  if (questions.length !== 1 || !record(q) || !nonempty(q.id) || q.isSecret || q.secret || q.sensitive ||
       !nonempty(q.question) || !Array.isArray(q.options) ||
       (q.multiSelect !== undefined && q.multiSelect !== false) ||
       q.minSelections !== undefined || q.initialAnswer !== undefined ||
@@ -252,7 +252,7 @@ export class T3 {
   async poll(name: Topic, cursor: string | null) {
     if (this.environmentId) throw new Error("Events are local only");
     const page = await this.call("events/poll", {
-      name, cursor, arguments: { includeSubagentChildren: true },
+      name, cursor, arguments: { includeSubagentChildren: false },
     });
     if (!record(page) || !Array.isArray(page.events) || !nonempty(page.cursor) ||
         typeof page.truncated !== "boolean" || typeof page.hasMore !== "boolean") {

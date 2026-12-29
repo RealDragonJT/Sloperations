@@ -50,6 +50,9 @@ function sections(layout: Layout) {
   check(layout.identities && typeof layout.identities === "object" && !Array.isArray(layout.identities) &&
     Object.values(layout.identities).every(v => typeof v === "string" && v.trim() && v.length <= 80),
     "Invalid webhook display names.");
+  check(layout.avatars === undefined || (layout.avatars && typeof layout.avatars === "object" &&
+    !Array.isArray(layout.avatars) && Object.values(layout.avatars).every(v => typeof v === "string" &&
+      URL.canParse(v) && new URL(v).protocol === "https:")), "Invalid webhook avatars.");
   const groups = [
     { name: "📋 OPERATIONS", channels: {
       "needs-attention": "Questions and decisions waiting for the owner.",
@@ -127,11 +130,10 @@ export async function provision(api: API, target: Target, layout: Layout, args: 
       const channel = category && unique(channels.filter(c => c.parent_id === category.id && c.name === name &&
         (!forum || c.type !== 0)));
       if (channel) verifyChannel(channel, target, name, category!.id, forum);
-      const wantsHook = true;
-      const hook = channel && wantsHook
+      const hook = channel
         ? unique(hooks.filter(h => h.channel_id === channel.id && h.name === "Sloperations")) : undefined;
       if (hook) verifyHook(hook, target, channel!.id);
-      return { name, topic, channel, wantsHook, hook, forum };
+      return { name, topic, channel, hook, forum };
     });
     return { name: group.name, category, children };
   });
@@ -154,7 +156,7 @@ export async function provision(api: API, target: Target, layout: Layout, args: 
     for (const child of section.children) {
       const channel = child.channel ?? await create(child.name, category?.id ?? "preview", child.topic, child.forum);
       let hook = child.hook;
-      if (child.wantsHook && !hook) {
+      if (!hook) {
         changes.push("webhook #" + child.name);
         if (apply && channel) {
           // The webhook endpoint has no guild parameter. Verify the target immediately before writing.

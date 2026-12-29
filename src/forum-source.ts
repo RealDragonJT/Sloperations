@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { cli, localMcp } from "./host.js";
 import { download, MiB, type Attachment, type Upload } from "./media.js";
-import type { Row } from "./routing.js";
-import { T3, type Sent } from "./t3.js";
+import { link, type Row } from "./routing.js";
+import { ResponseDenied, T3, type Sent } from "./t3.js";
 
 export type Item = {
   position: number; itemId: string; messageId: string; runId: string; type: string; status?: string;
@@ -63,9 +63,11 @@ export function conversation(port: number, token: string, environment: string, l
   async function page(args: object) {
     const result = await tool("t3_thread_read", { view: "messages", threadId: thread, ...args }) as Page;
     const t = result?.thread;
+    const native = "t3-thread://v2/" + environment + "/" + thread;
+    const web = link(environment, thread);
     if (t?.threadId !== thread || t.projectId !== row.project || t.movedTo || t.parentThreadId ||
         t.delegatedFrom || t.readOnly || !Array.isArray(result.items) || !Array.isArray(result.recentRuns) ||
-        (t.link && !t.link.includes("t3-thread://v2/" + environment + "/"))) throw new Error("Source changed");
+        ![native, web].some(url => t.link === url || t.link?.endsWith("](" + url + ")"))) throw new Error("Source changed");
     return result;
   }
   return {
@@ -85,7 +87,7 @@ export function conversation(port: number, token: string, environment: string, l
       return result;
     },
     async upload(file, post) {
-      if (remote) throw new Error("File delivery needs a local endpoint");
+      if (remote) throw new ResponseDenied("File delivery needs a local endpoint");
       const dir = mkdtempSync(join(tmpdir(), "forum-"));
       try {
         const path = join(dir, "upload");

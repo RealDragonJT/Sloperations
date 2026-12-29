@@ -33,6 +33,7 @@ export function fromOwner(m: Incoming, post: string, board: Board) {
 export class Forums {
   private db: DatabaseSync;
   private work = new Map<string, Work>();
+  private readonly started = Date.now();
   constructor(path: string, private board: Board, private host: Machine, private policy: ForumPolicy,
               private source: (row: Row) => Conversation,
               private questionReply?: (post: string, message: Incoming) => Promise<boolean>) {
@@ -67,27 +68,42 @@ export class Forums {
     return this.db.prepare("SELECT * FROM posts WHERE thread=? AND closed=0").get(thread) as Mapping | undefined;
   }
 
-  async verify(thread: string, name: string, post: string) {
-    const current = this.address(thread);
+  async verify(thread: string, name: string, post: string, closing = false) {
+    const current = closing ? this.db.prepare("SELECT * FROM posts WHERE thread=?").get(thread) : this.address(thread);
     if (current?.name !== name || current.post !== post) throw new Error("Forum route disabled");
     await this.board.check(name, post);
   }
 
   private async deliver(p: Mapping, key: string, who: string, part: Part) {
-    const digest = createHash("sha256").update(JSON.stringify(part)).digest("hex");
+    const hash = createHash("sha256");
+    if ("files" in part) {
+      for (const file of part.files) hash.update(file.name).update(file.data);
+    } else hash.update(JSON.stringify(part));
+    const digest = hash.digest("hex");
     const old = this.db.prepare("SELECT * FROM deliveries WHERE post=? AND key=?").get(p.post, key);
     if (old?.digest === digest) return;
     const marker = old ? Number(old.marker) : randomInt(1, 2147483647);
     const message = old?.message ? String(old.message) : undefined;
     if (!old) this.db.prepare("INSERT INTO deliveries VALUES(?,?,?,NULL,NULL)").run(p.post, key, marker);
     let recovered: string | undefined;
-    if (old && !message && "components" in part) {
-      // A crash after Discord accepted the write can lose its receipt.
-      const recent = await this.board.history(p.post, p.last);
-      recovered = recent.find(m => m.webhook_id === this.board.manifest.routes[p.name]?.webhookId &&
-        m.components?.[0]?.id === marker)?.id;
+    if (old && !message) {
+      // A crash after Discord accepted the write can lose its receipt. Check
+      // every page after the last known delivery before retrying the same part.
+      const last = this.db.prepare(`SELECT message FROM deliveries WHERE post=? AND message IS NOT NULL
+        ORDER BY length(message) DESC,message DESC LIMIT 1`).get(p.post);
+      let after = last?.message ? String(last.message) : p.post;
+      for (;;) {
+        const recent = await this.board.history(p.post, after);
+        recovered = recent.find(m => m.webhook_id === this.board.manifest.routes[p.name]!.webhookId &&
+          ("components" in part ? m.components?.[0]?.id === marker :
+            m.attachments?.length === part.files.length && part.files.every((f, i) =>
+              m.attachments![i]?.filename === f.name && m.attachments![i]?.size === f.data.length)))?.id;
+        if (recovered || recent.length < 100) break;
+        after = recent.at(-1)!.id;
+      }
     }
-    const id = await this.board.write(p.name, who, part, { post: p.post, message: message ?? recovered, marker });
+    const id = recovered && "files" in part ? recovered :
+      await this.board.write(p.name, who, part, { post: p.post, message: message ?? recovered, marker });
     this.db.prepare("UPDATE deliveries SET digest=?,message=? WHERE post=? AND key=?").run(digest, id, p.post, key);
   }
 
@@ -95,6 +111,11 @@ export class Forums {
     await this.verify(p.thread, p.name, p.post);
     const history = await this.board.history(p.post, p.last);
     for (const m of history) {
+      // Save a lost webhook receipt before advancing the Discord cursor past it.
+      if (m.webhook_id === this.board.manifest.routes[p.name]!.webhookId && m.components?.[0]?.id) {
+        this.db.prepare("UPDATE deliveries SET message=? WHERE post=? AND marker=? AND message IS NULL")
+          .run(m.id, p.post, m.components[0].id);
+      }
       if (fromOwner(m, p.post, this.board)) {
         await this.verify(p.thread, p.name, p.post);
         const { thread } = await api.read();
@@ -112,11 +133,13 @@ export class Forums {
                 this.db.prepare("INSERT INTO inbound VALUES(?,?,?,?,NULL,NULL)")
                   .run(m.id, p.post, m.content, JSON.stringify(files));
               }
+              await this.verify(p.thread, p.name, p.post);
               const sent = await api.send("discord-" + m.id, existing ? String(existing.body) : m.content, files);
               this.db.prepare("UPDATE inbound SET body=NULL,files=NULL,message=?,run=? WHERE id=?")
                 .run(sent.messageId, sent.runId, m.id);
             } catch (error) {
               if (!(error instanceof ResponseDenied)) throw error;
+              this.db.prepare("DELETE FROM inbound WHERE id=? AND message IS NULL").run(m.id);
               await this.deliver(p, "denied:" + m.id, "system", { components: [
                 display("Couldn’t send that message. Continue in T3 with the thread’s existing permissions.")] });
             }
@@ -170,24 +193,40 @@ export class Forums {
       const replies = groups.get(item.runId);
       if (!owner && replies?.at(-1) !== item) continue;
       if (!owner && run && replies) {
-        const updates = (done ? replies.slice(0, -1) : replies)
+        const updates = (done && run.status === "completed" ? replies.slice(0, -1) : replies)
           .filter(i => i.status !== "running" && i.text?.trim()).map(i => safe(i.text));
         const since = Date.parse(run.startedAt || run.requestedAt);
         if (!done) this.work.set(row.thread, { since, work: updates.at(-1)?.slice(0, 160) });
         const key = "progress:" + item.runId;
         const existing = this.db.prepare("SELECT 1 FROM deliveries WHERE post=? AND key=?").get(p.post, key);
-        if (updates.length || existing) {
-          await this.deliver(p, key, identity(row), progress(updates.length ? updates : ["Work finished."],
+        if (updates.length || existing || !done) {
+          await this.deliver(p, key, identity(row), progress(updates.length || !done ? updates : ["Work finished."],
             since, done ? Date.parse(run.completedAt || item.updatedAt) : undefined));
         }
         if (!done || run.status !== "completed") continue;
       } else if (!owner) continue;
-      const parts = await formatReply(item.text ?? "");
-      if (safe(item.text ?? "") === item.text) {
-        for (const file of api.files(item)) parts.push({ files: [file] });
+      const text = item.text ?? "";
+      const parts = await formatReply(text);
+      if (safe(text) === text) {
+        try {
+          for (const file of api.files(item)) parts.push({ files: [file] });
+        } catch {
+          parts.push({ components: [display("An attachment is unavailable here. Open the original in T3.")] });
+        }
       }
       for (const [index, part] of parts.entries()) {
         await this.deliver(p, item.messageId + ":" + index, owner ? "owner" : identity(row), part);
+      }
+    }
+    for (const run of runs.values()) {
+      if (!allowed(run.runId) || groups.has(run.runId)) continue;
+      const since = Date.parse(run.startedAt || run.requestedAt);
+      const key = "progress:" + run.runId;
+      if (run.status === "running") {
+        this.work.set(row.thread, { since });
+        await this.deliver(p, key, identity(row), progress([], since));
+      } else if (run.completedAt && this.db.prepare("SELECT 1 FROM deliveries WHERE post=? AND key=?").get(p.post, key)) {
+        await this.deliver(p, key, identity(row), progress(["Run " + run.status + "."], since, Date.parse(run.completedAt)));
       }
     }
     this.db.prepare("UPDATE posts SET cursor=?,updated=? WHERE post=?").run(checkpoint, row.updated, p.post);
@@ -200,8 +239,8 @@ export class Forums {
     if (!p) {
       const baseline = await api.read();
       if (baseline.thread.archived) return;
-      const started = Number(this.db.prepare("SELECT started FROM binding").get()!.started);
-      const cursor = row.created >= started ? -1 : baseline.items.at(-1)?.position ?? -1;
+      // A new allowlist after a restart must not import old conversations.
+      const cursor = row.created >= this.started ? -1 : baseline.items.at(-1)?.position ?? -1;
       const post = await this.board.start(name, title, link(this.host.environmentId, row.thread), active);
       this.db.prepare("INSERT INTO posts VALUES(?,?,?,?,?,?,?,0,0)").run(row.thread, row.project, name,
         post, cursor, post, title);
@@ -231,7 +270,13 @@ export class Forums {
         this.work.delete(p.thread);
       } catch { failed = true; }
     }
+    let remaining = 3;
     for (const row of open) {
+      // Pace first-time setup independently of activity in existing posts.
+      if (!this.db.prepare("SELECT 1 FROM posts WHERE thread=?").get(row.thread)) {
+        if (!remaining) continue;
+        remaining--;
+      }
       const slug = project(this.host, row);
       const name = this.board.manifest.routes[slug]?.forum ? slug : "miscellaneous";
       try { await this.syncPost(row, name, active); }

@@ -9,13 +9,14 @@ export type Post = { id: string; name: string; guild_id: string; parent_id: stri
 export type Incoming = Message & { id: string; components?: { id: number; content?: string }[] };
 type API = Pick<REST, "get" | "post" | "patch">;
 type Channel = Parameters<typeof verifyChannel>[0];
-type Guild = { id: string; owner_id: string; roles?: { id: string; managed: boolean; tags?: { bot_id?: string } }[] };
+type Guild = { id: string; owner_id: string; roles?: { id: string; managed: boolean; permissions?: string; tags?: { bot_id?: string } }[] };
 const valid = (id: string) => /^\d{15,22}$/.test(id);
 
 export async function privateForum(api: Pick<REST, "get">, target: Target, id: string, name: string) {
   if (!valid(id)) throw new Error("Invalid forum");
   const guild = await api.get(Routes.guild(target.guildId)) as Guild;
-  if (guild.id !== target.guildId || guild.owner_id !== target.ownerId) throw new Error("Server changed");
+  if (guild.id !== target.guildId || guild.owner_id !== target.ownerId ||
+      guild.roles?.some(r => (BigInt(r.permissions ?? "0") & 8n) && r.tags?.bot_id !== target.botId)) throw new Error("Server changed");
   const channel = await api.get(Routes.channel(id)) as Channel;
   if (channel.id !== id || !channel.parent_id) throw new Error("Forum changed");
   // Discord also creates a view grant for the bot's own managed integration role.

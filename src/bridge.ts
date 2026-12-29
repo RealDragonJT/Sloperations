@@ -39,15 +39,15 @@ export class Bridge {
     return this.serial(async () => {
       const source = this.sources.get(machine);
       if (!source) throw new Error("Unknown machine");
-      // Routed hosts reconcile only visible, currently open requests from complete scans.
-      if (source.routed) return { more: false, truncated: false };
       let more = false;
       for (const topic of ["thread.needs_input", "thread.input_resolved"] as const) {
         const page = await source.t3.poll(topic, this.ledger.cursor(machine, topic));
-        this.ledger.savePage(machine, topic, page);
+        // Keep the DM readiness probe and event cursors live. Routed questions come
+        // only from complete, filtered thread scans, including the local host.
+        this.ledger.savePage(machine, topic, source.routed ? { ...page, events: [] } : page);
         more ||= page.hasMore;
       }
-      await this.refreshAll(machine, source);
+      if (!source.routed) await this.refreshAll(machine, source);
       // Report a checkpointed gap only once the caller can receive a successful result.
       return { more, truncated: this.ledger.takeGap(machine) };
     });
@@ -68,13 +68,13 @@ export class Bridge {
           (t.requestId === p.requestId || t.requestId.startsWith(prefix)));
         return { ...p, requestId: existing?.requestId ?? prefix + randomUUID() };
       });
-      for (const t of approvals) {
+      for (const t of source.routed ? this.ledger.active(machine) : approvals) {
         if (!events.some(p => p.threadId === t.threadId && p.requestId === t.requestId)) {
           this.ledger.mark(t, "closed");
         }
       }
       this.ledger.savePage(machine, "thread.needs_input", {
-        events, cursor: "snapshot", truncated: false,
+        events, cursor: null, truncated: false,
       });
       await this.refreshAll(machine, source);
     });
@@ -169,6 +169,8 @@ export class Bridge {
   }
 
   async forumReply(channel: string, event: Message) {
+    if (event.author.id !== this.owner.userId || event.author.bot || event.webhook_id ||
+        event.channel_id !== channel || event.type !== 19) return false;
     const id = event.message_reference?.message_id;
     if (!id) return false;
     const ticket = this.ledger.lookup(id);
