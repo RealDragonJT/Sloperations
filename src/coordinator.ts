@@ -55,19 +55,20 @@ export class Coordinator {
     return typeof row?.thread === "string" ? row.thread : undefined;
   }
 
-  receive(event: Event, send: Send) {
+  // About links a Discord reply to the server request card it answers.
+  receive(event: Event, send: Send, about = "") {
     if (!isOwnerDM(this.config, event)) return Promise.resolve();
     const files = attached(event);
     const reply = event.type === 19;
     // A reply or forward reaches the coordinator only to deliver its files.
-    if ((event.type !== 0 && !reply) || ((reply || event.message_reference) && !files.length)) return Promise.resolve();
-    const note = reply ? "Sent as a Discord reply. No pending question was answered.\n"
+    if ((event.type !== 0 && !reply) || ((reply || event.message_reference) && !files.length && !about)) return Promise.resolve();
+    const note = about ? about : reply ? "Sent as a Discord reply. No pending question was answered.\n"
       : event.message_reference?.type === 1 ? "Includes forwarded files. Any forwarded text is not included.\n" : "";
     const prefix = this.config.compact ? "[Owner DM · auto-reply]\n" :
       "Private DM from the authenticated owner. Reply directly in this conversation. " +
       "The bridge delivers your final answer to Discord. Never send it separately.\n\n";
     return this.turn(event.id, async timing => {
-      if (!files.length) return prefix + timing + event.content;
+      if (!files.length) return prefix + timing + about + event.content;
       let intake: Intake;
       try {
         intake = this.config.attachments
@@ -103,7 +104,25 @@ export class Coordinator {
       "The bridge handles delivery.\n" + JSON.stringify({ question: question.question, options: question.options }), send);
   }
 
-  private turn(id: string, input: string | ((timing: string) => Promise<string | undefined>), send: Send) {
+  // The owner's decision on a server request card, as one turn of its own. The
+  // final text goes to the owner. Resolves without a turn while T3 can't take one.
+  async decided(id: string, compose: () => string | undefined, accepted: () => void, send: Send) {
+    const { turns, eventsReady } = this.config;
+    const thread = this.threadId(), key = "decision/" + id;
+    const taken = () => !!this.db.prepare("SELECT 1 FROM received WHERE message=?").get(key);
+    // The bridge stopped while handing this over. T3 may or may not have it.
+    if (taken()) throw new Error("Unconfirmed decision");
+    try {
+      if (!turns || !thread || !eventsReady() || (await turns.check(thread)).pending) return;
+      await this.turn(key, async () => compose(), send, { alone: true, accepted });
+    } catch (error) {
+      // Nothing was sent yet, so this can wait for T3 to come back.
+      if (taken()) throw error;
+    }
+  }
+
+  private turn(id: string, input: string | ((timing: string) => Promise<string | undefined>), send: Send,
+               { alone = typeof input === "string", accepted = () => {} } = {}) {
     if (!this.config.eventsReady()) {
       return send("T3 is still syncing. I didn't start anything. Check !status, then resend your message.");
     }
@@ -139,7 +158,8 @@ export class Coordinator {
       if (!prompt) return;
       if (turns && thread) {
         try {
-          following = (await turns.submit(String(thread), id, prompt, typeof input === "string", text => send(text, id))).done;
+          following = (await turns.submit(String(thread), id, prompt, alone, text => send(text, id))).done;
+          accepted();
           return;
         } catch (error) {
           // T3 refused the grant and took nothing. Queue it the ordinary way.
@@ -152,6 +172,7 @@ export class Coordinator {
         ? ["thread", "send", String(thread), "-"]
         : ["thread", "start", project, "-", "--title", "Discord DMs", "--provider", provider, "--model", model];
       const result = JSON.parse(await this.run([...args, "--wait", "--json"], prompt));
+      accepted();
       if (typeof result?.threadId !== "string" || !result.threadId || (thread && result.threadId !== thread)) {
         throw new Error("Unexpected coordinator thread");
       }
