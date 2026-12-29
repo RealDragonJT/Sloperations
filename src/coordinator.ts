@@ -107,6 +107,7 @@ export class Coordinator {
   // The owner's decision on a server request card, as one turn of its own. The
   // final text goes to the owner. Resolves without a turn while T3 can't take one.
   async decided(id: string, compose: () => string | undefined, accepted: () => void, send: Send) {
+    // It only ever queues a new turn. The CLI could answer an open T3 question with it.
     const { turns, eventsReady } = this.config;
     const thread = this.threadId(), key = "decision/" + id;
     const taken = () => !!this.db.prepare("SELECT 1 FROM received WHERE message=?").get(key);
@@ -114,7 +115,7 @@ export class Coordinator {
     if (taken()) throw new Error("Unconfirmed decision");
     try {
       if (!turns || !thread || !eventsReady() || (await turns.check(thread)).pending) return;
-      await this.turn(key, async () => compose(), send, { alone: true, accepted });
+      await this.turn(key, async () => compose(), send, { live: () => !!compose(), accepted });
     } catch (error) {
       // Nothing was sent yet, so this can wait for T3 to come back.
       if (taken()) throw error;
@@ -122,7 +123,7 @@ export class Coordinator {
   }
 
   private turn(id: string, input: string | ((timing: string) => Promise<string | undefined>), send: Send,
-               { alone = typeof input === "string", accepted = () => {} } = {}) {
+               decision?: { live: () => boolean; accepted: () => void }) {
     if (!this.config.eventsReady()) {
       return send("T3 is still syncing. I didn't start anything. Check !status, then resend your message.");
     }
@@ -158,12 +159,13 @@ export class Coordinator {
       if (!prompt) return;
       if (turns && thread) {
         try {
-          following = (await turns.submit(String(thread), id, prompt, alone, text => send(text, id))).done;
-          accepted();
+          following = (await turns.submit(String(thread), id, prompt, !!decision || typeof input === "string",
+            text => send(text, id), decision?.live)).done;
+          decision?.accepted();
           return;
         } catch (error) {
           // T3 refused the grant and took nothing. Queue it the ordinary way.
-          if (!(error instanceof ResponseDenied)) throw error;
+          if (decision || !(error instanceof ResponseDenied)) throw error;
           this.config.report?.("T3 refused steering. Queueing owner DMs.");
         }
       }
@@ -172,7 +174,6 @@ export class Coordinator {
         ? ["thread", "send", String(thread), "-"]
         : ["thread", "start", project, "-", "--title", "Discord DMs", "--provider", provider, "--model", model];
       const result = JSON.parse(await this.run([...args, "--wait", "--json"], prompt));
-      accepted();
       if (typeof result?.threadId !== "string" || !result.threadId || (thread && result.threadId !== thread)) {
         throw new Error("Unexpected coordinator thread");
       }

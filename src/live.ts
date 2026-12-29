@@ -12,7 +12,7 @@ import { Turns } from "./turns.js";
 import { publisher } from "./publish.js";
 import { machines, Router } from "./routing.js";
 import { Fleet } from "./fleet.js";
-import { deliver, openStore, policy, resting, withdrawGuilds } from "./continuity.js";
+import { deliver, enqueue, openStore, policy, resting, withdrawGuilds } from "./continuity.js";
 import { reconcile } from "./handoffs.js";
 import { activityProbe, noteDM } from "./activity.js";
 import { Attachments } from "./attachments.js";
@@ -236,11 +236,13 @@ async function start() {
   try { decide = guilds ? decider(process.env) : undefined; }
   catch { log("Server chat decider disabled. Check its settings."); }
   const chat = store && guilds ? new GuildChat(store, client.rest, {
-    owner: userId, bot: botId, notify: post, report: log, decide, turn: compose => coordinator.serverTurn(compose),
+    owner: userId, bot: botId, notify: post, report: log, decide,
+    parent: id => { const place = client.channels.cache.get(id); return place?.isThread() ? place.parentId ?? undefined : undefined; },
+    turn: compose => coordinator.serverTurn(compose),
     ended: (latest, run) => coordinator.serverTurnEnded(latest, run),
   }) : undefined;
   const requests = store && chat ? new Requests(store, client.rest, {
-    ...owner, bot: botId, notify: post, report: log, hold: () => resting(store, Date.now(), !!probe),
+    ...owner, bot: botId, report: log, warn: (id, text) => { enqueue(store, "request/" + id, "task", text); }, hold: () => resting(store, Date.now(), !!probe),
     tell: (id, compose, accepted) => coordinator.decided(id, compose, accepted, send),
   }) : undefined;
   async function handle(event: Message & { id: string }) {

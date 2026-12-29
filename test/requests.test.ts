@@ -6,10 +6,11 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { openStore, policy, resting } from "../src/continuity.js";
+import { deliver, enqueue, openStore, policy, resting } from "../src/continuity.js";
 import { Coordinator } from "../src/coordinator.js";
 import { GuildChat, queuePost, type GuildEvent } from "../src/guild.js";
 import { closeRequest, listRequests, openRequest, Requests, type Ask } from "../src/requests.js";
+import { ResponseDenied } from "../src/t3.js";
 import { Turns } from "../src/turns.js";
 
 // Everything here is invented. Discord, T3 and the model are mocks. The bridge
@@ -35,10 +36,13 @@ async function setup(t: TestContext) {
   const db = open();
   const notices: string[] = [], reports: string[] = [], replies: string[] = [];
   const turns: { id: string; prompt: string }[] = [];
-  const host = { pending: 0, down: false, refuse: false, hold: false };
-  const api = new Turns({
+  const host = { pending: 0, down: false, refuse: 0, deny: false, hold: false, attempts: 0, gate: undefined as Promise<void> | undefined };
+  const api = () => new Turns({
     queueDM: async (_, id, prompt) => {
-      if (host.refuse) throw new Error("Lost contact");
+      host.attempts++;
+      await host.gate;
+      if (host.deny) throw new ResponseDenied();
+      if (host.refuse-- > 0) throw new Error("Lost contact");
       turns.push({ id, prompt });
       return { messageId: "m" + turns.length, runId: "r" + turns.length };
     },
@@ -49,8 +53,9 @@ async function setup(t: TestContext) {
     },
     waitRun: async (_, runId) => ({ timedOut: false, status: "completed", runId, resultRunId: undefined }),
   }, async (_, run) => "Answer " + run, () => {}, { pace: 1, missing: 20 });
-  const coordinator = new Coordinator(file, { ...profile, provider: "p", model: "m", compact: true, eventsReady: () => true, turns: api },
-    async () => { throw new Error("The CLI isn't used here"); });
+  const talk = () => new Coordinator(file, { ...profile, provider: "p", model: "m", compact: true, eventsReady: () => true, turns: api() },
+    async () => { notices.push("CLI used"); throw new Error(); });
+  const coordinator = talk();
   db.prepare("INSERT INTO conversation VALUES (?,?,?,?)").run(owner.id, dm, "test", "chat");
 
   const posts: Card[] = [], patches: { path: string; body: Card }[] = [];
@@ -66,10 +71,10 @@ async function setup(t: TestContext) {
     patch: async (path: string, { body }: { body: Card }) => { patches.push({ path, body }); return {}; },
   };
   const chat = new GuildChat(db, {} as never, { owner: owner.id, bot, turn: async () => ({}), ended: async () => true,
-    notify: async () => {}, report: text => { reports.push(text); }, pace: 100000 });
-  const create = (store = db) => new Requests(store, rest as never, { ...profile, hold: () => host.hold, pace: 3,
-    notify: async text => { notices.push(text); }, report: text => { reports.push(text); },
-    tell: (id, compose, accepted) => coordinator.decided(id, compose, accepted, async text => { replies.push(text); }) });
+    notify: async () => {}, report: text => { reports.push(text); }, parent: id => id === thread ? lobby : undefined, pace: 100000 });
+  const create = (store = db, to = coordinator) => new Requests(store, rest as never, { ...profile, hold: () => host.hold, pace: 3,
+    warn: (id, text) => { notices.push(text); enqueue(store, "request/" + id, "task", text); }, report: text => { reports.push(text); },
+    tell: (id, compose, accepted) => to.decided(id, compose, accepted, async text => { replies.push(text); }) });
   const requests = create();
   const closers: (() => Promise<unknown>)[] = [];
   t.after(async () => {
@@ -84,7 +89,8 @@ async function setup(t: TestContext) {
 
   const press = async (custom: string, extra: object = {}) => {
     const shown: Card[] = [];
-    const message = { id: "960000000000000000", author: { id: bot }, webhookId: null };
+    const card = db.prepare("SELECT card FROM guild_requests WHERE id=?").get(custom.split(":")[1]!)?.card;
+    const message = { id: card ?? "969999999999999999", author: { id: bot }, webhookId: null };
     await requests.click({ isButton: () => true, customId: custom, applicationId: bot, guildId: null, channelId: dm,
       user: owner, message, update: async (body: Card) => { shown.push(body); }, ...extra } as never);
     return shown[0];
@@ -97,7 +103,7 @@ async function setup(t: TestContext) {
     return { said, ...made };
   };
   const status = (id: string) => db.prepare("SELECT status FROM guild_requests WHERE id=?").get(id)?.status;
-  return { file, db, open, chat, create, requests, coordinator, closers, host, discord, posts, patches, turns, notices, reports, replies, press, ask, status };
+  return { file, db, open, chat, create, talk, requests, coordinator, closers, host, discord, posts, patches, turns, notices, reports, replies, press, ask, status };
 }
 
 test("a request travels from a server thread to the owner's card and back with its source", async t => {
@@ -113,12 +119,13 @@ test("a request travels from a server thread to the owner's card and back with i
   const args = { message: said.id, kind: "media", request: "Look at [a photo](https://x.test)\n**now**", scope: "One photo" };
   const made = await tool("guild_request", args);
   assert.deepEqual([made.status, made.asker.id, made.server, made.channel, made.message], ["pending", guest.id, server, thread, said.id]);
+  assert.equal(made.threadIn, lobby, "the thread's channel is known at once");
   assert.equal((await tool("guild_request", args)).duplicate, true);
   await until(() => s.posts.length === 1);
   const [card] = s.posts as [Card];
   const lines = card.content.split("\n");
   assert.equal(lines.length, 5, "request text and names can't add lines");
-  assert.ok(lines[1]!.startsWith("> Look at") && lines[1]!.includes("\\[a photo](") && !lines[1]!.includes(" **now"));
+  assert.ok(lines[1]!.startsWith("> Look at") && lines[1]!.includes("\\[a photo\\](") && !lines[1]!.includes(" **now"));
   assert.ok(lines[3]!.includes(`<@${guest.id}>`) && lines[3]!.includes(`<#${thread}> under <#${lobby}>`));
   assert.ok(lines[3]!.includes(`https://discord.com/channels/${server}/${thread}/${said.id}`));
   assert.deepEqual(card.allowed_mentions, { parse: [] });
@@ -140,7 +147,7 @@ test("a request travels from a server thread to the owner's card and back with i
   // One follow-up in the original place, and nothing beyond it.
   const follow = { message: said.id, text: "Sure", request: made.id };
   assert.equal((await tool("guild_reply", follow)).status, "queued");
-  assert.equal((await tool("guild_reply", follow)).status, "duplicate");
+  assert.equal((await tool("guild_reply", follow)).status, "refused");
   assert.equal(s.db.prepare("SELECT channel FROM guild_outbox WHERE id=?").get(said.id + ":reply:" + made.id)!.channel, thread);
   assert.equal((await tool("guild_requests"))[0].status, "approved");
   assert.equal((await tool("guild_request_close", { id: made.id })).status, "refused");
@@ -178,6 +185,11 @@ test("several requests stay separate, and a revised, closed or expired card can'
   assert.equal(s.status(a.id), "replaced");
   assert.equal(closeRequest(s.db, c.id).status, "closed");
   await until(() => s.posts.length === 4 && s.patches.length === 2);
+  const cardOf = (id: string) => String(s.db.prepare("SELECT card FROM guild_requests WHERE id=?").get(id)!.card);
+  assert.deepEqual(s.patches.map(p => p.path.split("/").at(-1)).sort(), [cardOf(a.id), cardOf(c.id)].sort());
+  for (const r of [a, b, c, revised]) {
+    assert.equal(s.posts[Number(BigInt(cardOf(r.id)) - 960000000000000000n)]!.nonce, r.id, "each card belongs to its own request");
+  }
   assert.ok(s.patches.every(p => p.body.components.length === 0));
   assert.match((await s.press("gr:" + a.id + ":approve"))!.content, /Replaced/);
   assert.match((await s.press("gr:" + c.id + ":approve"))!.content, /Closed/);
@@ -199,6 +211,8 @@ test("a DM reply to a card is a linked conversation, not a decision", async t =>
   assert.equal(s.requests.about(reply("960000000000000999")), undefined);
   assert.equal(s.requests.about(reply("960000000000000000", { type: 0 })), undefined);
   const said = reply("960000000000000000");
+  const card = String(s.db.prepare("SELECT card FROM guild_requests WHERE id=?").get(id)!.card);
+  assert.equal(card, said.message_reference!.message_id);
   await s.coordinator.receive(said, async text => { s.replies.push(text); }, s.requests.about(said));
   assert.match(s.turns[0]!.prompt, new RegExp("^\\[Owner DM · auto-reply\\][^]*pressed no button[^]*" + id + "[^]*\\nyes, but only the first one$"));
   assert.deepEqual(s.replies, ["Answer r1"]);
@@ -262,19 +276,98 @@ test("outages delay a card or decision without repeating it, and a lost handover
   assert.equal(s.turns.length, 1);
 
   const b = await s.ask({ request: "B" });
-  s.host.refuse = true;
+  s.host.refuse = 9;
   await s.press("gr:" + b.id + ":approve");
   await until(() => s.notices.length === 1);
-  s.host.refuse = false;
+  s.host.refuse = 0;
   await sleep(20);
   assert.deepEqual([s.turns.length, s.notices.length], [1, 1], "never sent twice");
 
-  // The bridge stopped between claiming a decision and T3's receipt.
-  const c = await s.ask({ request: "C" });
-  s.db.prepare("INSERT INTO received VALUES (?)").run("decision/" + c.id);
-  await s.press("gr:" + c.id + ":deny");
-  await until(() => s.notices.length === 2);
-  assert.equal(s.turns.length, 1);
+  // The warning survives a Discord outage, and is delivered once.
+  const sent: string[] = [];
+  let broken = true;
+  const discord = { edit: async () => {}, send: async (_: string, body: { content: string }) => {
+    if (broken) throw new Error("Discord is down");
+    sent.push(body.content);
+    return { id: "1", content: "" };
+  } };
+  await assert.rejects(deliver(s.db, discord));
+  broken = false;
+  for (let i = 0; i < 2; i++) await deliver(s.db, discord, () => Date.now() + 60000);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!, /couldn't confirm[^]*> B$/);
+});
+
+test("a restart keeps waiting decisions and never repeats one T3 may have", async t => {
+  const s = await setup(t);
+  let release = () => {};
+  s.host.gate = new Promise(resolve => { release = resolve; });
+  s.closers.push(async () => { release(); await sleep(20); });
+  const a = await s.ask({ request: "A" }), b = await s.ask({ request: "B" });
+  await until(() => s.posts.length === 2);
+  await s.press("gr:" + a.id + ":approve");
+  await until(() => s.host.attempts === 1);
+  // It dies here, with A submitted but not confirmed. B is decided while T3 is down.
+  clearInterval((s.requests as unknown as { poll: NodeJS.Timeout }).poll);
+  await s.press("gr:" + b.id + ":deny");
+  // Older than the retention limit, but still undelivered.
+  s.db.prepare("UPDATE guild_requests SET created=1 WHERE id=?").run(b.id);
+  s.host.gate = undefined;
+  const store = s.open(), coordinator = s.talk(), after = s.create(store, coordinator);
+  s.closers.push(async () => { await after.close(); await coordinator.close(); store.close(); });
+  await until(() => s.notices.length === 1 && s.turns.length === 1);
+  assert.match(s.notices[0]!, /> A$/);
+  assert.match(s.turns[0]!.prompt, /pressed Deny[^]*"request":"B"/);
+  await sleep(20);
+  assert.deepEqual([s.notices.length, s.turns.length], [1, 1]);
+});
+
+test("turning server chat off stops a decision that is being retried", async t => {
+  const s = await setup(t);
+  const { id } = await s.ask();
+  let release = () => {};
+  s.host.gate = new Promise(resolve => { release = resolve; });
+  s.host.refuse = 1;
+  await s.press("gr:" + id + ":approve");
+  await until(() => s.host.attempts === 1);
+  await s.chat.receive(event(owner, "!guild off"));
+  release();
+  await until(() => s.notices.length === 1);
+  assert.deepEqual([s.host.attempts, s.turns.length], [1, 0]);
+});
+
+test("a refused grant never sends a decision through the CLI, which could answer a question", async t => {
+  const s = await setup(t);
+  const { id } = await s.ask();
+  s.host.deny = true;
+  await s.press("gr:" + id + ":approve");
+  await until(() => s.notices.length === 1);
+  assert.match(s.notices[0]!, /couldn't confirm/);
+  assert.equal(s.turns.length, 0);
+});
+
+test("only the owner's answer makes an extra public reply available, once", async t => {
+  const s = await setup(t);
+  const reply = (r: { id: string; said: GuildEvent }) => queuePost(s.db, r.said.id, "reply", "x", { request: r.id }).status;
+  const a = await s.ask({ request: "A" }), b = await s.ask({ request: "B" });
+  assert.equal(closeRequest(s.db, a.id).status, "closed");
+  assert.equal(reply(a), "refused", "closing its own request earns nothing");
+  await until(() => !!s.db.prepare("SELECT card FROM guild_requests WHERE id=?").get(b.id)!.card);
+  const card = String(s.db.prepare("SELECT card FROM guild_requests WHERE id=?").get(b.id)!.card);
+  s.requests.about({ ...event(owner, "fine"), type: 19, message_reference: { message_id: card, channel_id: dm } });
+  assert.equal(reply(b), "refused");
+  closeRequest(s.db, b.id);
+  assert.equal(reply(b), "queued");
+  s.db.exec("DELETE FROM guild_outbox");
+  assert.equal(reply(b), "refused", "used once, even after the outbox is cleaned");
+});
+
+test("request text can't disguise links or reorder the card", async t => {
+  const s = await setup(t);
+  await s.ask({ request: "[a](https://x.test/a_b) [Message](https://example.org) \\[c](https://y.test) \u202etxt <@1>" });
+  await until(() => s.posts.length === 1);
+  const line = s.posts[0]!.content.split("\n")[1]!;
+  assert.equal(line, "> \\[a\\](https://x.test/a_b) \\[Message\\](https://example.org) \\\\\\[c\\](https://y.test)  txt \\<@1\\>");
 });
 
 test("a failed card update is repaired later", async t => {

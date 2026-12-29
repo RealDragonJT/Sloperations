@@ -6,7 +6,7 @@ import type { Message } from "./discord.js";
 import type { Decide } from "./guild-decisions.js";
 import { transaction } from "./handoffs.js";
 import { sensitive } from "./media.js";
-import { requestTables, settled, withdrawRequests } from "./requests.js";
+import { requestTables, followUp, withdrawRequests } from "./requests.js";
 
 type User = { id: string; username?: string; global_name?: string | null; bot?: boolean };
 export type GuildEvent = Omit<Message, "author"> & {
@@ -33,6 +33,8 @@ type Options = {
   ended: (latest: number, run: string | null) => Promise<boolean>;
   notify: (text: string) => Promise<void>;
   report: (reason: string) => void;
+  // The channel a Discord thread belongs to.
+  parent?: (channel: string) => string | undefined;
   decide?: Decide;
   pace?: number;
 };
@@ -73,7 +75,7 @@ type Action = "reply" | "react" | "edit" | "delete";
 
 // Called by the coordinator's tools. The message ID alone picks the destination. Replies
 // and reactions need a message the bridge received. Edits and deletions need
-// one it posted through guild_reply. A settled owner request allows one more reply.
+// one it posted through guild_reply. An owner's answer to a request allows one more reply.
 export function queuePost(db: DatabaseSync, message: string, action: Action, value: string | null = null,
                           extra: { request?: string } = {}) {
   if (action === "react") {
@@ -84,10 +86,10 @@ export function queuePost(db: DatabaseSync, message: string, action: Action, val
   }
   return transaction(db, () => {
     const own = action === "edit" || action === "delete";
-    const target = extra.request ? settled(db, extra.request, message) : db.prepare(`SELECT guild,channel FROM ${own ? "guild_posts" : "guild_messages"}
+    const target = extra.request ? followUp(db, extra.request, message) : db.prepare(`SELECT guild,channel FROM ${own ? "guild_posts" : "guild_messages"}
       JOIN guilds USING(guild) WHERE message=? AND ${own ? inScope : available}`).get(message);
     if (!target) {
-      if (extra.request) return { status: "refused", reason: "That request isn't settled, or doesn't match this message." };
+      if (extra.request) return { status: "refused", reason: "The owner hasn't answered that request, it was already used, or it's for another message." };
       return { status: "refused", reason: own ? "Not one of your messages in this channel, or server chat is off."
         : "Unknown message, or server chat is off." };
     }
@@ -142,7 +144,7 @@ export class GuildChat {
       .run(event.id, guild, event.channel_id, Date.now()).changes) return;
     const line = this.line(event);
     this.db.exec("DELETE FROM guild_askers WHERE message NOT IN (SELECT message FROM guild_messages)");
-    this.db.prepare("INSERT OR REPLACE INTO guild_askers VALUES (?,?)").run(event.id, JSON.stringify(line.from));
+    this.db.prepare("INSERT OR REPLACE INTO guild_askers VALUES (?,?)").run(event.id, JSON.stringify({ ...line.from, threadIn: this.options.parent?.(event.channel_id) }));
 
     let room = this.rooms.get(event.channel_id);
     if (!room) this.rooms.set(event.channel_id, room = { guild, lines: [], addressed: new Set(), wake: false });

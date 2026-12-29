@@ -145,12 +145,12 @@ The coordinator can take part in Discord servers from the same conversation it u
 When someone on a server wants something only the owner can allow, the coordinator can call `guild_request`. The bridge sends the owner a DM card with **Approve** and **Deny**. The card shows the request, its scope, who asked, the channel or thread, and a link to the message. The bridge fills in the source itself.
 
 - Only the owner's button in the owner's DM counts, and the first press is final. A late press just shows what the request became. Open cards expire after three days.
-- A press gives the coordinator one turn marked `[Owner decision · server request card]` with the same details. **The bridge runs nothing and grants nothing.** The coordinator can do just that much, or name the step only the owner can take. Its final text goes to the owner's DM. It can answer the asker once more by passing the request ID to `guild_reply`.
+- A press gives the coordinator one turn marked `[Owner decision · server request card]` with the same details. **The bridge runs nothing and grants nothing.** The coordinator can do just that much, or name the step only the owner can take. Its final text goes to the owner's DM. It can answer the asker once more by passing the request ID to `guild_reply`. A request it closed itself allows that only if the owner replied to its card.
 - The owner can also reply to a card in Discord. The coordinator receives those words with the card's details, and the card stays open. It can send a revised card, which replaces the old one, or close it with `guild_request_close`. No tool can approve.
 - Up to ten requests can be open, three per person. `guild_requests` lists them. During a server turn it shows only that channel's.
-- `!guild off` withdraws that server's open requests and any decision not yet handed over. New cards wait for quiet hours to end unless the owner is active. If the bridge can't confirm a handover, it tells the owner instead of repeating it.
+- `!guild off` withdraws that server's open requests and any decision not yet handed over. New cards wait for quiet hours to end unless the owner is active. If the bridge can't confirm a handover, it saves a notice for the owner instead of repeating it.
 
-Settled requests are deleted ten days after they were made.
+Settled requests are deleted ten days after they were made. A decision waiting for T3 is kept until it is handed over.
 
 ### Private DM attachments
 

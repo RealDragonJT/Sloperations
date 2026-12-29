@@ -77,7 +77,7 @@ export function companion(db: DatabaseSync, files?: Attachments) {
     const message = z.string().regex(/^\d{15,22}$/);
     const requestId = z.string().regex(/^[0-9a-f]{24}$/);
     server.registerTool("guild_reply", {
-      description: "Publicly reply to one server chat message by its ID. Everyone on that server can see it. One reply per message. A settled guild_request allows one more: pass its ID as request. Never include private material.",
+      description: "Publicly reply to one server chat message by its ID. Everyone on that server can see it. One reply per message. Once the owner has answered a guild_request, its ID allows one more: pass it as request. Never include private material.",
       inputSchema: { message, text: z.string().trim().min(1).max(2000), request: requestId.optional() },
     }, ({ message, text, request }) => result(queuePost(db, message, "reply", text, { request })));
     server.registerTool("guild_react", {
