@@ -37,6 +37,9 @@ const requests = new RegExp([
   please + String.raw`(?:let me|can i|could i|may i|i want to|i wanna|i'd like to|i would like to) hear (?:you|your voice|it from you)\b`,
 ].join("|"), "i");
 const refusal = /(?:\b(?:no|not|never|without|stop|avoid|skip|disable|instead of|rather than)\b|n't\b).{0,40}\b(?:voice|audio|aloud|out loud|speak(?:ing)?|speech)\b|\b(?:text only|only text|just text|(?:in|as|by|via|with) (?:plain )?text|in writing)\b/i;
+const cancelled = /\b(?:never ?mind|cancel (?:that|this|it)|scratch that|forget (?:that|this|it)|on second thought|changed my mind|(?:don't|dont|do not) (?:do|bother|send)(?: with)? (?:that|this|it))\b/i;
+// A typed request counts only when nothing else in the message could take it back.
+const doubt = /\b(?:no|nope|nah|not|never|dont|without|stop|avoid|skip|cancel|scratch|forget|wait|hold|unless|rather|text|type|typed|writ(?:e|ing|ten))\b|n't\b/i;
 
 // true: the owner asked for speech. false: the owner refused it. undefined: neither.
 // Only the owner's own words count, never a file, a quote or the model. When unsure, stay with text.
@@ -44,7 +47,8 @@ export function voiceRequest(event: Message) {
   const own = event.content.replaceAll("’", "'").replace(/^\s*>.*$/gm, "\n").replace(/```[^]*?(?:```|$)|`[^`]*`|"[^"]*"|“[^”]*”/g, " … ");
   const note = isVoiceNote(event);
   const asked = own.split(/[.!?;\n]+/).some(sentence => requests.test(sentence.trim()));
-  return { note, allowed: refusal.test(own) ? false : note || asked || undefined };
+  const refused = refusal.test(own) || cancelled.test(own) || (asked && doubt.test(own));
+  return { note, allowed: refused ? false : note || asked || undefined };
 }
 
 // One reply covers every DM in its turn. A refusal in any of them wins.
