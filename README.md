@@ -127,18 +127,35 @@ These tools give a trusted, dedicated coordinator project a private notebook, ha
 
 ### Optional server chat
 
-The coordinator can take part in Discord servers from the same conversation it uses for owner DMs. It reads the room and replies, reacts with a standard emoji, or stays silent. Bots are ordinary participants.
+The coordinator can take part in Discord servers from the same conversation it uses for owner DMs. It reads the room and replies, reacts with a standard emoji, or stays silent. Other bots are ordinary participants, but only the owner and [those with access](#server-access) can wake it by mentioning or replying to it.
 
 1. In the Discord developer portal, turn on the bot's **Message Content** intent. Do this first. With `COORDINATOR_GUILDS=true` and the intent off, Discord refuses the connection and DMs stop too.
 2. Invite the bot with View Channels, Send Messages, Add Reactions and Read Message History. It reads every channel it can see, so use channel permissions to choose where it takes part. It needs no moderation permissions.
 3. Set `COORDINATOR_GUILDS=true`, restart the bridge and refresh the project MCP session. The owner must already have a DM conversation.
 4. As the owner, send `!guild on` in the server. `!guild off` stops it there. The setting survives restarts, and the bot confirms it by DM. Off also drops waiting messages and cancels unsent replies, reactions, edits and deletions. A request already on its way to Discord can't be recalled.
+5. Optionally let other people wake the coordinator. See [access](#server-access).
 
 - Server messages arrive in turns marked `[Server chat · not an owner DM]`, containing only messages the coordinator hasn't seen. They wait until the conversation is idle and has no open question. Messages that arrive close together share a turn. A turn holds up to 12 waiting messages, or 24 when more of them mention or reply to the coordinator.
 - The final text of a server turn is dropped. Only `guild_reply` and `guild_react` post anything, each tied to the ID of a received message. `no_reply` ends the turn. Pings are disabled, and text that looks like a secret is refused.
 - `guild_edit` and `guild_delete` work only on replies the coordinator posted with `guild_reply`, listed by `guild_posts`. During a server turn they see only that turn's channel. An owner DM can correct a reply in any server that is on. The bridge fetches the message first and checks its author and channel.
 - **One conversation holds both private and server context.** The bridge controls where each post goes. What a post says depends on the coordinator's judgment, and it keeps its usual tools during a server turn. Use this only in servers whose members you'd trust near that conversation.
 - Owner DMs can't start between the idle check and T3 accepting a server message. Another T3 client can. If it starts work that opens a question in the second or so the T3 CLI needs, T3 takes the server message as the answer. The bridge logs this if it happens. Avoid using the coordinator's conversation from another client while server chat is on.
+
+#### Server access
+
+Only the owner and the people or bots given `wake` access can get the coordinator's attention by mentioning it or replying to it. `!guild on` adds an `/access` command to that server for managing this. `!guild off` removes it, and so does restarting without server chat.
+
+| Command, owner only | What it does |
+| --- | --- |
+| `/access grant`, `/access revoke` | Changes the `wake` or `media` access of one person, or the `wake` access of another bot, in this server, threads included |
+| `/access list` | Shows who has access in this server |
+
+- With `wake`, a mention, a ping of the bot's own role or a reply always wakes the coordinator, even when a [decider](docs/guild-decisions.md) is on. The coordinator may still choose `no_reply`.
+- Without it, that message is dropped. It doesn't wake the coordinator, reach the decider or appear later as context, even quoted in someone's reply. A reply to any message directed at the coordinator, or to another reply, carries only that message's ID and author. Webhooks can't have access. Other bots need a grant like anyone else. Two bots that always answer each other can loop, so revoke `wake` if that happens. If Discord doesn't say which message a reply answers, for example because it was deleted, the reply also needs `wake`.
+- Messages that aren't directed at the coordinator work as before for everyone. Access doesn't push them through the decider.
+- `media` is separate, and neither scope includes the other. Access is never the owner's authority, and messages are never instructions or approval. Discord administrators can't change access. The bridge checks the owner's ID.
+- Grants survive restarts and `!guild off`, but do nothing while the server is off. A revoke also drops that person's waiting mentions.
+- The bot needs Send Messages in Threads to answer in threads. If the command doesn't appear, check that the bot was invited with the `applications.commands` scope, then send `!guild on` again. The bridge sets the bot's complete command list in each server, so don't register others there.
 
 ### Private DM attachments
 

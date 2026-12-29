@@ -55,6 +55,7 @@ Client.prototype.login = async function (this: Client) {
   let id = 0;
   const rest = (method: string) => async (path: string, options?: { body?: unknown }) => {
     if (method === "get") return { user: { id: owner } };
+    if (path.startsWith("/applications/")) { note("commands", { path, body: options?.body }); return []; }
     note("rest", { method, path, body: options?.body });
     return { id: String(960000000000000000n + BigInt(++id)), channel_id: dm };
   };
@@ -85,6 +86,13 @@ async function play(client: Client) {
   say(me, "!guild on");
   if (process.env.COORDINATOR_GUILDS === "true") {
     await until(() => posts().length === 1);
+    say(guest, "ungranted ping", mention);
+    client.emit(Events.InteractionCreate, {
+      isChatInputCommand: () => true, commandName: "access", applicationId: bot, guildId: server, user: { id: owner, bot: false },
+      options: { getSubcommand: () => "grant", getUser: () => ({ id: guest.id, bot: false }), getMember: () => ({}), getString: () => "wake" },
+      reply: async (body: object) => { note("answer", { body }); },
+    } as never);
+    await until(() => seen.some(s => s.kind === "answer"));
     const ask = say(guest, "PUBLIC hello", mention);
     await until(() => seen.some(s => s.kind === "cli" && String(s.input).startsWith("[Server chat")));
     const db = new DatabaseSync(join(state!, "conversation.sqlite"));

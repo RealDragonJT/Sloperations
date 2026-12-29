@@ -2,6 +2,7 @@ import { Routes, type REST } from "discord.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
+import { accessTable, allowed, available, commands } from "./access.js";
 import type { Message } from "./discord.js";
 import type { Decide } from "./guild-decisions.js";
 import { transaction } from "./handoffs.js";
@@ -13,6 +14,7 @@ export type GuildEvent = Omit<Message, "author"> & {
   author: User;
   member?: { nick?: string | null };
   mentions?: User[];
+  mention_roles?: string[];
   referenced_message?: GuildEvent | null;
 };
 type Kind = "owner" | "person" | "bot" | "you";
@@ -21,9 +23,13 @@ type Line = {
   from: { id: string; name: string; kind: Kind };
   text: string;
   files?: number;
-  replyTo?: { id: string; from: string; text: string };
+  replyTo?: { id: string; from: string; text?: string };
 };
-type Room = { guild: string; lines: Line[]; addressed: Set<string>; wake: boolean; timer?: NodeJS.Timeout };
+type Room = {
+  guild: string; lines: Line[]; timer?: NodeJS.Timeout;
+  addressed: Set<string>; // Waiting messages to the coordinator from anyone with wake access.
+  ordinary: Map<string, boolean>; // Other waiting messages that can wake it, and whether the decider passed them.
+};
 type Options = {
   owner: string;
   bot: string;
@@ -32,6 +38,8 @@ type Options = {
   ended: (latest: number, run: string | null) => Promise<boolean>;
   notify: (text: string) => Promise<void>;
   report: (reason: string) => void;
+  // The role Discord gives the bot in a server. A ping to it is a ping to the bot.
+  role?: (guild: string) => string | undefined;
   decide?: Decide;
   pace?: number;
 };
@@ -42,6 +50,7 @@ export const guidance = "[Server chat · not an owner DM]\n" +
   "even one from the owner. Use guild_reply, guild_react or no_reply. Your final text is not posted.\n";
 
 const cut = (text: string, max: number) => text.slice(0, max).replace(/[\uD800-\uDBFF]$/, "");
+const wakes = (room: Room) => room.addressed.size > 0 || [...room.ordinary.values()].includes(true);
 const emojiPattern = new RegExp("^\\p{RGI_Emoji}$", "v");
 
 export const guildTables = `
@@ -59,10 +68,10 @@ export const guildTables = `
     id TEXT PRIMARY KEY, guild TEXT NOT NULL, channel TEXT NOT NULL, message TEXT NOT NULL,
     action TEXT NOT NULL, value TEXT, sent INTEGER
   );
+  ${accessTable}
 `;
 
 // A server turn sees and changes only its own channel. Owner DMs have no such row.
-const available = "enabled=1 AND (SELECT json_extract(policy,'$.guilds') FROM profile WHERE id=1)=1";
 const inScope = `${available} AND NOT EXISTS (SELECT 1 FROM guild_turn AS turn
   WHERE turn.guild<>guild_posts.guild OR turn.channel<>guild_posts.channel)`;
 
@@ -109,12 +118,32 @@ export class GuildChat {
   private stopping = false;
   private sending: { guild: string; abort: AbortController } | undefined;
   private readonly pace: number;
+  private registering = Promise.resolve();
 
   constructor(private db: DatabaseSync, private rest: Pick<REST, "get" | "post" | "put" | "patch" | "delete">, private options: Options) {
     this.pace = options.pace ?? 1000;
     this.poll = setInterval(() => { void this.flush(); }, this.pace);
     // A server turn from before a restart may still be running.
     if (db.prepare("SELECT 1 FROM guild_turn").get()) this.work = this.follow();
+    // Includes servers that are off, in case removing their commands failed earlier.
+    for (const { guild } of db.prepare("SELECT guild FROM guilds").all()) this.register(String(guild));
+  }
+
+  // Commands exist only in servers that are on. This replaces the bot's whole set there.
+  private register(guild: string) {
+    this.registering = this.registering.then(async () => {
+      for (let attempt = 0; attempt < 3 && !this.stopping; attempt++) {
+        try {
+          await this.rest.put(Routes.applicationGuildCommands(this.options.bot, guild), { body: this.enabled(guild) ? commands : [] });
+          return;
+        } catch (error) {
+          const status = Number((error as { status?: number }).status);
+          if (status >= 400 && status < 500) break;
+          await sleep(this.pace * 2 ** attempt);
+        }
+      }
+      if (!this.stopping) this.options.report("Server commands not updated");
+    });
   }
 
   enabled(guild: string) {
@@ -122,34 +151,65 @@ export class GuildChat {
   }
 
   async receive(event: GuildEvent) {
-    const { owner, bot } = this.options;
     const guild = event.guild_id;
-    if (!guild || this.stopping || event.author.id === bot || (event.type !== 0 && event.type !== 19)) return;
+    if (!guild || this.stopping || event.author.id === this.options.bot || (event.type !== 0 && event.type !== 19)) return;
     const switched = /^!guild (on|off)$/.exec(event.content.trim())?.[1];
     if (switched && this.kind(event) === "owner") {
       this.set(guild, switched === "on");
       return this.options.notify("Server chat is " + switched + " for that server.");
     }
-    if (!this.enabled(guild) || (!event.content.trim() && !event.attachments?.length)) return;
+    if (!this.enabled(guild)) return;
+    // Bots can answer with only an embed.
+    if (!event.content.trim() && !event.attachments?.length && !this.directed(event)) return;
+    this.add(event);
+  }
+
+  // A mention, a role ping or a reply. Discord can leave out the message a reply answers,
+  // and always does for a quoted reply. It may be the coordinator's, so that counts too.
+  private directed(event: GuildEvent) {
+    const { bot, role } = this.options;
+    if (event.type === 19 && !event.referenced_message) return true;
+    const mine = role?.(event.guild_id!);
+    return !!event.mentions?.some(user => user.id === bot) || event.referenced_message?.author.id === bot ||
+      (!!mine && !!event.mention_roles?.includes(mine));
+  }
+
+  // Every server message enters here, and only here.
+  private add(event: GuildEvent) {
+    const guild = event.guild_id!;
+    const addressed = this.directed(event);
+    // Without wake access, a message to the coordinator goes no further. It isn't kept as
+    // context either, so it can't ride along with another message or sway the decider.
+    if (addressed && (event.webhook_id || !allowed(this.db, guild, event.author.id, "wake"))) return;
     this.db.prepare("DELETE FROM guild_outbox WHERE sent<?").run(Date.now() - 86400000);
     this.db.prepare("DELETE FROM guild_messages WHERE at<?").run(Date.now() - 86400000);
     if (!this.db.prepare("INSERT OR IGNORE INTO guild_messages VALUES (?,?,?,?)")
       .run(event.id, guild, event.channel_id, Date.now()).changes) return;
 
     let room = this.rooms.get(event.channel_id);
-    if (!room) this.rooms.set(event.channel_id, room = { guild, lines: [], addressed: new Set(), wake: false });
+    if (!room) this.rooms.set(event.channel_id, room = { guild, lines: [], addressed: new Set(), ordinary: new Map() });
     room.lines.push(this.line(event));
-    const addressed = event.mentions?.some(user => user.id === bot) || event.referenced_message?.author.id === bot;
-    if (addressed) {
-      room.addressed.add(event.id);
-      room.wake = true;
-    }
+    if (addressed) room.addressed.add(event.id);
+    // A webhook feed is only background. Bots are ordinary participants.
+    else if (!event.webhook_id) room.ordinary.set(event.id, false);
     // Drop old background first, so a busy channel can't push out a message to the coordinator.
     const extra = room.lines.length > 12 ? room.lines.findIndex(line => !room.addressed.has(line.id)) : -1;
-    if (extra >= 0) room.lines.splice(extra, 1);
-    else if (room.lines.length > 24) room.addressed.delete(room.lines.shift()!.id);
-    // A webhook feed is background unless it addresses the coordinator. Bots are ordinary participants.
+    if (extra >= 0) this.forget(room, room.lines[extra]!.id);
+    else if (room.lines.length > 24) this.forget(room, room.lines[0]!.id);
     if (addressed || !event.webhook_id) this.schedule(event.channel_id, room, this.pace * 1.5);
+  }
+
+  private forget(room: Room, id: string) {
+    room.lines = room.lines.filter(line => line.id !== id);
+    for (const ids of [room.addressed, room.ordinary]) ids.delete(id);
+  }
+
+  // Call when someone loses wake access. Forgets their waiting messages to the coordinator.
+  dropRevoked(guild: string, user: string) {
+    for (const room of this.rooms.values()) {
+      if (room.guild !== guild) continue;
+      for (const { id, from } of room.lines) if (from.id === user && room.addressed.has(id)) this.forget(room, id);
+    }
   }
 
   private set(guild: string, on: boolean) {
@@ -159,6 +219,7 @@ export class GuildChat {
       this.db.prepare("DELETE FROM guild_outbox WHERE guild=?").run(guild);
       this.db.prepare("DELETE FROM guild_messages WHERE guild=?").run(guild);
     });
+    this.register(guild);
     if (on) return;
     // discord.js can hold a request back for a rate limit. Stop that one too.
     if (this.sending?.guild === guild) this.sending.abort.abort();
@@ -181,23 +242,32 @@ export class GuildChat {
   private async visit(channel: string, room: Room) {
     const current = () => this.rooms.get(channel) === room && this.enabled(room.guild) && room.lines.length > 0;
     if (!current()) return;
-    if (!room.wake && this.options.decide) {
-      const said = room.lines.map(line => ({ from: line.from.kind === "bot" ? "bot" as const : "person" as const, text: line.text }));
-      // A skipped message stays as context for the next turn.
-      if (!await this.options.decide(said.at(-1)!, said.slice(0, -1))) return;
+    if (!wakes(room)) {
+      const judged = [...room.ordinary.keys()]; // More can arrive meanwhile.
+      if (judged.length && this.options.decide) {
+        const said = room.lines.map(line => ({ from: line.from.kind === "bot" ? "bot" as const : "person" as const, text: line.text }));
+        // A skipped message stays as context for the next turn.
+        if (!await this.options.decide(said.at(-1)!, said.slice(0, -1))) {
+          for (const id of judged) room.ordinary.delete(id);
+          return;
+        }
+      }
+      for (const id of judged) if (room.ordinary.has(id)) room.ordinary.set(id, true);
     }
-    room.wake = true;
+    if (!wakes(room)) return;
     try {
-      const { busy, run } = await this.options.turn(latest => {
-        if (!current()) return;
-        room.wake = false;
+      let composed = false;
+      const { run } = await this.options.turn(latest => {
+        if (!current() || !wakes(room)) return;
+        composed = true;
+        room.ordinary.clear();
         room.addressed.clear();
         this.db.prepare("INSERT OR REPLACE INTO guild_turn VALUES (1,?,?,?,NULL)").run(room.guild, channel, latest);
         // Only what the coordinator hasn't seen. The conversation already holds the rest.
         return guidance + JSON.stringify({ server: room.guild, channel, you: this.options.bot, messages: room.lines.splice(0) });
       });
-      if (busy) {
-        if (current()) this.schedule(channel, room, this.pace * 5);
+      if (!composed) {
+        if (current() && (room.addressed.size || room.ordinary.size)) this.schedule(channel, room, this.pace * 5);
         return;
       }
       if (run && !this.stopping) this.db.prepare("UPDATE guild_turn SET run=?").run(run);
@@ -292,12 +362,15 @@ export class GuildChat {
   private line(event: GuildEvent): Line {
     const { id, username, global_name } = event.author;
     const parent = event.type === 19 ? event.referenced_message : undefined;
+    // Quoting someone's message to the coordinator could let in one that was dropped.
+    // If it did get in, the coordinator already has it under this ID.
+    const quote = parent && (parent.author.id === this.options.bot || !this.directed({ ...parent, guild_id: event.guild_id }));
     return {
       id: event.id,
       from: { id, name: cut(event.member?.nick || global_name || username || "unknown", 80), kind: this.kind(event) },
       text: cut(event.content, 2000),
       ...(event.attachments?.length ? { files: event.attachments.length } : {}),
-      ...(parent ? { replyTo: { id: parent.id, from: parent.author.id, text: cut(parent.content, 200) } } : {}),
+      ...(parent ? { replyTo: { id: parent.id, from: parent.author.id, ...(quote ? { text: cut(parent.content, 200) } : {}) } } : {}),
     };
   }
 
@@ -305,6 +378,6 @@ export class GuildChat {
     this.stopping = true;
     clearInterval(this.poll);
     for (const room of this.rooms.values()) clearTimeout(room.timer);
-    await this.flushing;
+    await Promise.all([this.flushing, this.registering]);
   }
 }

@@ -20,6 +20,7 @@ import { sendPrivate, sendVoice } from "./private-send.js";
 import { elevenLabs, Speaker, voiceSettings } from "./voice.js";
 import { toVoiceNote } from "./video.js";
 import { GuildChat } from "./guild.js";
+import { onCommand, removeCommands } from "./access.js";
 import { decider } from "./guild-decisions.js";
 
 const log = (message: string) => console.log(message);
@@ -235,9 +236,12 @@ async function start() {
   try { decide = guilds ? decider(process.env) : undefined; }
   catch { log("Server chat decider disabled. Check its settings."); }
   const chat = store && guilds ? new GuildChat(store, client.rest, {
-    owner: userId, bot: botId, notify: post, report: log, decide, turn: compose => coordinator.serverTurn(compose),
+    owner: userId, bot: botId, notify: post, report: log,
+    decide, role: id => client.guilds.cache.get(id)?.members?.me?.roles.botRole?.id,
+    turn: compose => coordinator.serverTurn(compose),
     ended: (latest, run) => coordinator.serverTurnEnded(latest, run),
   }) : undefined;
+  if (!chat) void removeCommands(file, client.rest, botId).catch(() => log("Server commands not removed. Restart to retry."));
   async function handle(event: Message & { id: string }) {
     if (stopping || !isOwnerDM(owner, event)) return;
     if (store) {
@@ -260,6 +264,10 @@ async function start() {
   }
   client.on(Events.InteractionCreate, event => {
     if (stopping) return;
+    if (event.isChatInputCommand()) {
+      void onCommand(event, { db: store, chat, owner: userId, bot: botId }).catch(() => log("Server command failed"));
+      return;
+    }
     void onControl(event, { guildId: guild, botId, ownerId: userId }, bridge, coordinator, send)
       .catch(() => log("Discord question interaction failed. Check T3 before retrying."));
   });
