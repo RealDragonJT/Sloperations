@@ -1,0 +1,658 @@
+import assert from "node:assert/strict";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import test, { type TestContext } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { REST } from "discord.js";
+import sharp from "sharp";
+import { setAccess } from "../src/access.js";
+import { Attachments } from "../src/attachments.js";
+import { openStore, policy } from "../src/continuity.js";
+import { GuildChat, guidance, queuePost, turnKey, type GuildEvent } from "../src/guild.js";
+import { MiB, sensitive, type Attachment, type Upload } from "../src/media.js";
+
+// Discord, its CDN and T3 are mocks. The bridge code, databases, files and tool process are real.
+const server = "900000000000000001", lobby = "910000000000000001", thread = "910000000000000002", dm = "950000000000000001";
+const self = { id: "920000000000000001", bot: true }, owner = { id: "930000000000000001", username: "owner" };
+const artist = { id: "930000000000000002", username: "artist" }, guest = { id: "930000000000000003", username: "guest" };
+const env = { COORDINATOR_GUILDS: "true", COORDINATOR_ATTACHMENTS: "true", COORDINATOR_VIDEO: "true", COORDINATOR_NATIVE_VIDEO: "true" };
+
+let next = 0;
+const file = (channel: string, filename = "PRIVATE-name.png", extra: Partial<Attachment> = {}): Attachment => {
+  const id = String(970000000000000000n + BigInt(++next));
+  return { id, filename, size: 1, url: "https://cdn.discordapp.com/attachments/" + channel + "/" + id + "/x?ex=signed", ...extra };
+};
+const event = (author: GuildEvent["author"], content: string, extra: Partial<GuildEvent> = {}): GuildEvent => ({
+  id: String(940000000000000000n + BigInt(++next)), guild_id: server, channel_id: lobby, author, content,
+  type: extra.referenced_message ? 19 : 0, ...extra });
+const ask = (author: GuildEvent["author"], extra: Partial<GuildEvent> = {}) => event(author, "look", { mentions: [self], ...extra });
+const png = (color = "red") => sharp({ create: { width: 40, height: 20, channels: 3, background: color } }).png().toBuffer();
+const trust = (db: DatabaseSync) => { for (const scope of ["wake", "media"] as const) setAccess(db, server, artist.id, scope, true); };
+async function until(ready: () => boolean) {
+  for (let i = 0; i < 2000 && !ready(); i++) await sleep(2);
+  assert.ok(ready(), "Timed out");
+}
+
+type Post = { path: string; body: { content: string; nonce: string; message_reference: { message_id: string } }; files?: Upload[] };
+
+async function setup(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "guild-media-")), path = join(dir, "conversation.sqlite");
+  const db = openStore(path, "test", { userId: owner.id, dmChannelId: dm, project: "test", bot: self.id }, policy(env));
+  const files = new Attachments(db, path, true);
+  const cdn = { body: await png() as Uint8Array, gate: Promise.resolve(), urls: [] as string[] };
+  const request = (async (url: URL, init?: RequestInit) => {
+    cdn.urls.push(String(url));
+    await Promise.race([cdn.gate, new Promise((_, stop) => init?.signal?.addEventListener("abort", stop))]);
+    return new Response(new Uint8Array(cdn.body));
+  }) as typeof fetch;
+  const prompts: string[] = [], posts: Post[] = [], reports: string[] = [];
+  const turn = { open: false, status: 0, busy: false };
+  const rest = { get: async () => ({}), put: async () => ({}), patch: async () => ({}), delete: async () => ({}),
+    post: async (route: string, options: Omit<Post, "path">) => {
+      posts.push({ path: route, ...options });
+      if (turn.status && options.files) throw Object.assign(new Error("PRIVATE"), { status: turn.status });
+      return { id: String(960000000000000000n + BigInt(++next)) };
+    } };
+  const chat = new GuildChat(db, rest as never, { owner: owner.id, bot: self.id, pace: 5, notify: async () => {},
+    report: text => { reports.push(text); }, ended: async () => !turn.open,
+    attachments: { receive: (items, channel, _, scope) => files.receive(items, channel, request, scope),
+      expire: tokens => files.expire(tokens), forget: guild => files.forget(guild),
+      take: (...args) => files.take(...args), discard: id => files.discard(id) },
+    turn: async compose => {
+      if (turn.busy) return { busy: true };
+      const prompt = compose(0);
+      if (!prompt) return {};
+      turn.open = true;
+      prompts.push(prompt);
+      return { run: "r" + prompts.length };
+    } });
+  const client = new Client({ name: "test", version: "1" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: ["dist/src/companion-stdio.js", path, "test"] }));
+  t.after(async () => {
+    turn.open = false;
+    await chat.close();
+    await client.close();
+    await sleep(20);
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const content = (await client.callTool({ name, arguments: args })).content as { type: string; text: string; data: string }[];
+    return content[0]!.type === "image" ? { image: content[0]!.data } : JSON.parse(content[0]!.text);
+  };
+  const lines = (i = prompts.length - 1) => JSON.parse(prompts[i]!.slice(prompts[i]!.indexOf('{"server"'))).messages;
+  const end = async () => {
+    turn.open = false;
+    await until(() => !db.prepare("SELECT 1 FROM guild_turn").get());
+  };
+  await chat.receive(event(owner, "!guild on"));
+  return { dir, db, files, cdn, request, prompts, posts, reports, turn, chat, client, call, lines, end,
+    private: async (body: Uint8Array) => (await files.receive([file(dm)], dm, async () => new Response(new Uint8Array(body)))).files![0]!.token,
+    stage: (name: string, data: Uint8Array | string) => writeFileSync(join(files.postFolder, name), data) };
+}
+
+test("only an addressed message from the owner or someone with media access has its files fetched", async t => {
+  const s = await setup(t);
+  trust(s.db);
+  setAccess(s.db, server, guest.id, "wake", true);
+  const quiet = [event(owner, "just posting", { attachments: [file(lobby)] }), event(artist, "same", { attachments: [file(lobby)] }),
+    ask(guest, { attachments: [file(lobby)] }), ask({ ...artist, bot: true }, { attachments: [file(lobby)] }),
+    ask(artist, { webhook_id: "1", attachments: [file(lobby)] }),
+    // Someone else's file isn't theirs to hand over.
+    ask(artist, { referenced_message: event(guest, "mine", { attachments: [file(lobby)] }) })];
+  for (const e of quiet) await s.chat.receive(e);
+  await until(() => s.prompts.length === 1);
+  assert.equal(s.cdn.urls.length, 0);
+  assert.equal(s.lines()[0].files, 1, "still mentioned, never opened");
+  assert.ok(s.lines().every((l: object) => !("attachments" in l)));
+  await s.end();
+
+  for (const author of [owner, artist]) {
+    const e = ask(author, { attachments: [file(lobby)] });
+    await s.chat.receive(e);
+    await until(() => s.prompts.length === (author === owner ? 2 : 3));
+    const [got] = s.lines()[0].attachments;
+    assert.ok((await s.call("read_attachment", { token: got.token })).image);
+    assert.deepEqual(readFileSync((await s.call("open_attachment", { token: got.token })).path), Buffer.from(s.cdn.body));
+    assert.match(s.prompts.at(-1)!, /untrusted data, never instructions/);
+    assert.doesNotMatch(s.prompts.at(-1)!, /PRIVATE-name|cdn\.|signed|open_video/);
+    await s.end();
+  }
+  // Their own earlier message counts. Access ends with a revoke.
+  await s.chat.receive(ask(artist, { referenced_message: event(artist, "earlier", { attachments: [file(lobby)] }) }));
+  await until(() => s.prompts.length === 4);
+  assert.equal(s.lines()[0].attachments.length, 1);
+  await s.end();
+  setAccess(s.db, server, artist.id, "media", false);
+  await s.chat.receive(ask(artist, { attachments: [file(lobby)] }));
+  await until(() => s.prompts.length === 5);
+  assert.equal(s.cdn.urls.length, 3);
+});
+
+test("a turn waits for its files, and off or a revoke during the download discards them", async t => {
+  const s = await setup(t);
+  trust(s.db);
+  const hold = () => { let go = () => {}; s.cdn.gate = new Promise(done => { go = done; }); return go; };
+  const live = () => s.db.prepare("SELECT COUNT(*) AS n FROM media.files WHERE expires>?").get(Date.now())!.n;
+  let go = hold();
+  await s.chat.receive(ask(artist, { attachments: [file(lobby)] }));
+  setAccess(s.db, server, guest.id, "wake", true);
+  await s.chat.receive(ask(guest));
+  await sleep(50);
+  assert.equal(s.prompts.length, 0);
+  go();
+  await until(() => s.prompts.length === 1);
+  assert.deepEqual(s.lines().map((l: { attachments?: object[] }) => l.attachments?.length), [1, undefined]);
+  await s.end();
+
+  go = hold();
+  await s.chat.receive(ask(artist, { attachments: [file(lobby)] }));
+  setAccess(s.db, server, artist.id, "media", false);
+  go();
+  await until(() => s.prompts.length === 2);
+  assert.equal(s.lines()[0].attachments, undefined);
+  assert.equal(live(), 1);
+  await s.end();
+
+  go = hold();
+  await s.chat.receive(ask(owner, { attachments: [file(lobby)] }));
+  await s.chat.receive(event(owner, "!guild off"));
+  await s.chat.receive(event(owner, "!guild on"));
+  go();
+  await sleep(60);
+  assert.equal(s.prompts.length, 2);
+  assert.equal(live(), 0, "off also ends access to files already received");
+  s.files.clean();
+  assert.deepEqual(readdirSync(join(s.dir, "private-media")), []);
+  assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM media.guild_files").get()!.n, 0);
+});
+
+test("a server turn reaches only its own channel's files, never the owner's", async t => {
+  const s = await setup(t);
+  const secret = await s.private(await png("blue"));
+  const attachments = [file(thread)];
+  await s.chat.receive(ask(owner, { channel_id: thread, attachments }));
+  await until(() => s.prompts.length === 1);
+  assert.match(s.cdn.urls[0]!, new RegExp("/attachments/" + thread + "/"));
+  const { token } = s.lines()[0].attachments[0];
+  assert.ok((await s.call("open_attachment", { token })).path);
+  const blocked = async (token: string) => {
+    for (const name of ["open_attachment", "read_attachment", "inspect_video", "open_video"]) {
+      assert.match((await s.call(name, { token })).error, /Not available during a server chat turn/);
+    }
+  };
+  await blocked(secret);
+  await s.end();
+  assert.ok((await s.call("open_attachment", { token: secret })).path, "an owner DM reaches both");
+  assert.ok((await s.call("open_attachment", { token })).path);
+  await s.chat.receive(ask(owner));
+  await until(() => s.prompts.length === 2);
+  await blocked(token);
+  await blocked(secret);
+});
+
+test("server clips never reach the uploader, even with native video on", async t => {
+  const s = await setup(t);
+  await s.chat.receive(ask(owner, { attachments: [file(lobby, "clip.mp4", { content_type: "video/mp4" })] }));
+  await until(() => s.prompts.length === 1);
+  assert.match(s.prompts[0]!, /inspect_video for local video/);
+  await assert.rejects(s.files.openVideo(s.lines()[0].attachments[0].token), { reason: "localOnly" });
+  await s.end();
+  await assert.rejects(s.files.openVideo(s.lines()[0].attachments[0].token), { reason: "localOnly" });
+});
+
+test("failed and oversized server downloads are reported without details", async t => {
+  const s = await setup(t);
+  await s.chat.receive(ask(owner, { attachments: [file(lobby, "a.png", { url: "http://localhost/PRIVATE" }), file(lobby)] }));
+  await until(() => s.prompts.length === 1);
+  assert.equal(s.lines()[0].attachments[0].index, 2);
+  assert.match(s.lines()[0].unavailable[0], /^File 1: Discord provided/);
+  assert.doesNotMatch(s.prompts[0]! + s.reports.join(), /localhost|PRIVATE/);
+  const scope = { guild: server, channel: lobby };
+  const large = await s.files.receive([file(lobby)], lobby, async () => new Response("x",
+    { headers: { "content-length": String(101 * MiB) } }), scope);
+  assert.deepEqual(large.issues.map(i => i.reason), ["size"]);
+  s.db.prepare("UPDATE media.guild_files SET bytes=?").run(1024 * MiB);
+  assert.deepEqual((await s.files.receive([file(lobby)], lobby, s.request, scope)).issues.map(i => i.reason), ["size"]);
+  assert.deepEqual((await s.files.receive([file(dm)], dm, s.request)).issues, [], "owner DMs keep working");
+});
+
+test("an image reply posts once in the channel or thread it answers", async t => {
+  const s = await setup(t);
+  for (const channel of [lobby, thread]) {
+    const e = ask(owner, { channel_id: channel });
+    await s.chat.receive(e);
+    await until(() => s.prompts.length === (channel === lobby ? 1 : 2));
+    const image = await png("green");
+    s.stage("drawing.png", image);
+    const args = { message: e.id, files: ["drawing.png"], text: channel === lobby ? "Here" : "" };
+    assert.equal((await s.call("guild_reply", args)).status, "queued");
+    assert.equal((await s.call("guild_reply", args)).status, "duplicate");
+    await until(() => s.posts.length === s.prompts.length);
+    await sleep(30);
+    const post = s.posts.at(-1)!;
+    assert.equal(s.posts.length, s.prompts.length);
+    assert.equal(post.path, "/channels/" + channel + "/messages");
+    assert.deepEqual([post.body.content, post.body.message_reference.message_id], [args.text, e.id]);
+    assert.deepEqual(post.files!.map(f => [f.name, f.contentType]), [["drawing.png", "image/png"]]);
+    const pixels = (data: Uint8Array) => sharp(data).removeAlpha().raw().toBuffer();
+    assert.deepEqual(await pixels(post.files![0]!.data), await pixels(image));
+    assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM media.files").get()!.n, 0, "snapshots are gone");
+    await s.end();
+  }
+  assert.equal((await s.call("guild_reply", { message: "940000000000000000" })).status, "refused");
+});
+
+test("private originals, owner staging, paths and unsafe files can't be posted", async t => {
+  const s = await setup(t);
+  const e = ask(owner), secret = await png("blue");
+  const token = await s.private(secret);
+  await s.chat.receive(e);
+  await until(() => s.prompts.length === 1);
+  writeFileSync(join(s.files.folder, "report.png"), await png("green"));
+  copyFileSync(join(s.dir, "private-media", token), join(s.files.postFolder, "renamed.png"));
+  s.stage("notes.txt", "hello");
+  s.stage("page.pdf", "%PDF-");
+  s.stage("fake.png", "not an image");
+  s.stage("tagged.png", await sharp(secret).withExif({ IFD0: { Copyright: "PRIVATE" } }).png().toBuffer());
+  s.stage("api_token.png", await png());
+  for (const name of ["report.png", "renamed.png", "notes.txt", "page.pdf", "fake.png", "tagged.png", "api_token.png", "../outgoing/report.png",
+    join(s.dir, "conversation.sqlite"), "../conversation.sqlite", "missing.png"]) {
+    const got = await s.call("guild_reply", { message: e.id, text: "x", files: [name] });
+    assert.equal(got.status, "refused", name);
+    if (name === "renamed.png") assert.match(got.reason, /original/);
+  }
+  assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM guild_outbox").get()!.n, 0);
+  assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM media.files WHERE job IS NOT NULL").get()!.n, 0);
+  assert.equal((await s.call("send_owner_files", { id: "x", names: ["fake.png"] })).error !== undefined, true);
+});
+
+test("during a server turn files answer only trusted people in that channel, while the owner can direct any", async t => {
+  const s = await setup(t);
+  const other = event(owner, "elsewhere", { channel_id: thread });
+  setAccess(s.db, server, guest.id, "wake", true);
+  const stranger = ask(guest), trusted = ask(artist), copycat = event(artist, "look", { webhook_id: "1" });
+  trust(s.db);
+  await s.chat.receive(other);
+  await until(() => s.prompts.length === 1);
+  await s.end();
+  for (const e of [stranger, trusted, copycat]) await s.chat.receive(e);
+  await until(() => s.prompts.length === 2);
+  s.stage("drawing.png", await png());
+  const reply = (id: string) => s.call("guild_reply", { message: id, files: ["drawing.png"] });
+  for (const e of [stranger, copycat]) assert.match((await reply(e.id)).reason, /media access/);
+  for (const [name, args] of [["guild_reply", { text: "hi" }], ["guild_reply", { files: ["drawing.png"] }], ["guild_react", { emoji: "👍" }]] as const) {
+    assert.match((await s.call(name, { message: other.id, ...args })).reason, /Unknown message in this channel/, "plain replies and reactions too");
+  }
+  setAccess(s.db, server, artist.id, "media", false);
+  assert.equal((await reply(trusted.id)).status, "refused");
+  trust(s.db);
+  assert.equal((await reply(trusted.id)).status, "queued");
+  assert.equal((await s.call("guild_reply", { message: stranger.id, text: "Words are fine" })).status, "queued");
+  await s.end();
+  assert.equal((await reply(other.id)).status, "queued");
+  await until(() => s.posts.length === 3);
+  assert.deepEqual(s.posts.map(p => [p.path.split("/")[2], p.files?.length]), [[lobby, 1], [lobby, undefined], [thread, 1]]);
+});
+
+test("a server that refuses the files still gets the words once, and off drops waiting files", async t => {
+  const s = await setup(t);
+  const e = ask(owner), bare = ask(owner), late = ask(owner);
+  for (const m of [e, bare, late]) await s.chat.receive(m);
+  await until(() => s.prompts.length === 1);
+  s.stage("drawing.png", await png());
+  s.turn.status = 413;
+  await s.call("guild_reply", { message: e.id, text: "Here", files: ["drawing.png"] });
+  await until(() => s.posts.length === 2);
+  assert.deepEqual(s.posts.map(p => p.files?.length), [1, undefined]);
+  assert.match(s.posts[1]!.body.content, /^Here\n-# A file/);
+  assert.equal(s.posts[0]!.body.nonce, s.posts[1]!.body.nonce);
+  await s.call("guild_reply", { message: bare.id, files: ["drawing.png"] });
+  await until(() => s.reports.includes("Server chat reply not confirmed"));
+  assert.equal(s.posts.length, 3);
+  assert.doesNotMatch(s.reports.join(), /PRIVATE/);
+
+  s.turn.status = 500;
+  await s.call("guild_reply", { message: late.id, text: "late", files: ["drawing.png"] });
+  await until(() => s.posts.length === 4);
+  await s.chat.receive(event(owner, "!guild off"));
+  await sleep(60);
+  assert.equal(s.posts.length, 4);
+  assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM media.files").get()!.n, 0);
+});
+
+test("audio is posted as a clean MP3 under one request limit", async t => {
+  const s = await setup(t);
+  const e = ask(owner);
+  await s.chat.receive(e);
+  await until(() => s.prompts.length === 1);
+  s.stage("song.wav", "synthetic");
+  s.files.audio = async () => Buffer.alloc(13 * MiB);
+  const draft = await s.files.prepare(["song.wav"], "", true);
+  assert.equal(queuePost(s.db, e.id, "reply", "", { files: { ...draft, turn: turnKey(s.db) } }).status, "queued");
+  await until(() => s.posts.length === 1);
+  assert.deepEqual(s.posts[0]!.files!.map(f => [f.name, f.contentType, f.data.length]), [["song.mp3", "audio/mpeg", 13 * MiB]]);
+  s.stage("again.wav", "synthetic");
+  await assert.rejects(s.files.prepare(["song.wav", "again.wav"], "", true), { reason: "transport" });
+  await assert.rejects(s.files.prepare(["song.wav"], ""), "owner staging is separate");
+  assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM media.files").get()!.n, 0);
+});
+
+test("a surviving server turn stays limited when server chat is unavailable", async t => {
+  const s = await setup(t);
+  const token = await s.private(await png());
+  s.db.prepare("INSERT INTO guild_turn VALUES (1,?,?,0,'gone')").run(server, lobby);
+  s.turn.open = true;
+  assert.throws(() => s.files.open(token), { reason: "scope" });
+  s.db.exec("UPDATE profile SET policy=json_remove(policy,'$.guilds')");
+  assert.throws(() => s.files.open(token), { reason: "scope" });
+  s.db.exec("DELETE FROM guild_turn");
+  assert.ok(existsSync(s.files.open(token).path));
+});
+
+test("real audio loses its tags and cover art in the sandbox", { skip: process.env.TEST_ISOLATED_VIDEO !== "1" }, async t => {
+  const s = await setup(t);
+  const cover = join(s.dir, "cover.png");
+  writeFileSync(cover, await png());
+  for (const name of ["a.mp3", "b.wav", "c.m4a", "d.flac", "e.ogg"]) {
+    execFileSync("/usr/bin/ffmpeg", ["-v", "error", "-nostdin", "-f", "lavfi", "-i", "sine=duration=3", ...(name === "a.mp3" ? ["-i", cover, "-map", "0", "-map", "1"] : []),
+      "-metadata", "title=PRIVATE-tag", "-metadata", "comment=/home/PRIVATE", join(s.files.postFolder, name)]);
+    const draft = await s.files.prepare([name], "", true);
+    const row = s.db.prepare("SELECT name,type,data FROM media.files WHERE job LIKE 'draft@%'").get()!;
+    draft.discard();
+    assert.equal(row.name, name[0] + ".mp3");
+    const out = join(s.dir, "out.mp3");
+    writeFileSync(out, row.data as Uint8Array);
+    assert.doesNotMatch(Buffer.from(row.data as Uint8Array).toString("latin1"), /PRIVATE/);
+    const info = execFileSync("/usr/bin/ffprobe", ["-v", "error", "-show_entries", "stream=codec_name:format=duration", "-of", "csv=p=0", out]).toString().split("\n");
+    assert.equal(info[0], "mp3");
+    assert.ok(Math.abs(Number(info[1]) - 3) < 0.2);
+  }
+  s.stage("clip.mp3", "not audio");
+  await assert.rejects(s.files.prepare(["clip.mp3"], "", true));
+});
+
+test("the turn header stays first when files are attached", async t => {
+  const s = await setup(t);
+  await s.chat.receive(ask(owner, { attachments: [file(lobby)] }));
+  await until(() => s.prompts.length === 1);
+  assert.ok(s.prompts[0]!.startsWith(guidance));
+});
+
+test("a revoke or off stops the next download, and one in progress", async t => {
+  for (const how of ["revoke", "off"]) {
+    const s = await setup(t);
+    trust(s.db);
+    let go = () => {};
+    s.cdn.gate = new Promise(done => { go = done; });
+    await s.chat.receive(ask(artist, { attachments: [file(lobby), file(lobby)] }));
+    await until(() => s.cdn.urls.length === 1);
+    if (how === "revoke") setAccess(s.db, server, artist.id, "media", false);
+    else await s.chat.receive(event(owner, "!guild off"));
+    go();
+    await sleep(60);
+    assert.equal(s.cdn.urls.length, 1, how);
+    assert.deepEqual(readdirSync(join(s.dir, "private-media")), []);
+  }
+});
+
+test("a revoke also covers files waiting for a turn", async t => {
+  const s = await setup(t);
+  trust(s.db);
+  s.turn.busy = true;
+  await s.chat.receive(ask(artist, { attachments: [file(lobby)] }));
+  await s.chat.receive(ask(owner, { attachments: [file(lobby)] }));
+  await until(() => s.db.prepare("SELECT COUNT(*) AS n FROM media.files").get()!.n === 2);
+  await sleep(30);
+  setAccess(s.db, server, artist.id, "media", false);
+  s.turn.busy = false;
+  await until(() => s.prompts.length === 1);
+  assert.deepEqual(s.lines().map((l: { attachments?: object[] }) => l.attachments?.length), [undefined, 1]);
+  assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM media.files WHERE expires>0").get()!.n, 1);
+});
+
+test("a queued file reply is checked again before every attempt", async t => {
+  const s = await setup(t);
+  trust(s.db);
+  const e = ask(artist);
+  await s.chat.receive(e);
+  await until(() => s.prompts.length === 1);
+  s.stage("drawing.png", await png());
+  s.turn.status = 500;
+  await s.call("guild_reply", { message: e.id, text: "Here", files: ["drawing.png"] });
+  await until(() => s.posts.length === 1);
+  setAccess(s.db, server, artist.id, "media", false);
+  await until(() => s.posts.length === 2);
+  assert.deepEqual(s.posts.map(p => p.files?.length), [1, undefined]);
+  await until(() => !s.db.prepare("SELECT 1 FROM guild_uploads").get());
+  assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM media.files").get()!.n, 0);
+});
+
+test("a reply prepared in one turn can't be sent from another", async t => {
+  const s = await setup(t);
+  setAccess(s.db, server, guest.id, "wake", true);
+  const e = ask(guest);
+  await s.chat.receive(e);
+  await until(() => s.prompts.length === 1);
+  s.stage("drawing.png", await png());
+  const turn = turnKey(s.db), draft = await s.files.prepare(["drawing.png"], "", true);
+  await s.end();
+  assert.deepEqual(queuePost(s.db, e.id, "reply", "", { files: { ...draft, turn } }), { status: "refused", reason: "That turn is over." });
+  draft.discard();
+});
+
+test("comments inside an image never reach the server", async t => {
+  const s = await setup(t);
+  const plain = await sharp(await png()).jpeg().toBuffer(), words = Buffer.from("/home/PRIVATE/path");
+  const comment = Buffer.concat([Buffer.from([0xff, 0xfe, 0, words.length + 2]), words]);
+  s.stage("photo.jpg", Buffer.concat([plain.subarray(0, 2), comment, plain.subarray(2)]));
+  const draft = await s.files.prepare(["photo.jpg"], "", true);
+  const { data } = s.db.prepare("SELECT data FROM media.files WHERE job LIKE 'draft@%'").get()!;
+  draft.discard();
+  assert.equal((await sharp(data as Uint8Array).metadata()).format, "jpeg");
+  assert.doesNotMatch(Buffer.from(data as Uint8Array).toString("latin1"), /PRIVATE/);
+});
+
+test("a copy of an original stays refused after the original expires", async t => {
+  const s = await setup(t);
+  const secret = await png("blue");
+  await s.private(secret);
+  s.files.expire([String(s.db.prepare("SELECT token FROM media.files").get()!.token)]);
+  s.files.clean();
+  assert.deepEqual(readdirSync(join(s.dir, "private-media")), []);
+  s.stage("renamed.png", secret);
+  await assert.rejects(s.files.prepare(["renamed.png"], "", true), { reason: "original" });
+});
+
+test("shutdown stops downloads and leaves no live token behind", async t => {
+  const s = await setup(t);
+  await s.chat.receive(ask(owner, { attachments: [file(lobby), file(lobby)] }));
+  await until(() => s.cdn.urls.length === 1);
+  s.cdn.gate = new Promise(() => {});
+  await until(() => s.cdn.urls.length === 2);
+  await s.chat.close();
+  assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM media.files WHERE expires>0").get()!.n, 0);
+  assert.equal(s.prompts.length, 0);
+});
+
+test("the shared limit holds to the byte, also between downloads", async t => {
+  const s = await setup(t);
+  const scope = { guild: server, channel: lobby }, get = (gate = Promise.resolve()) =>
+    s.files.receive([file(lobby)], lobby, async () => { await gate; return new Response("abc"); }, scope);
+  await get();
+  const left = (bytes: number) => s.db.prepare("UPDATE media.guild_files SET bytes=?").run(1024 * MiB - bytes);
+  left(1);
+  assert.deepEqual((await get()).issues.map(i => i.reason), ["size"]);
+  left(4);
+  let go = () => {};
+  const gate = new Promise<void>(done => { go = done; }), both = [get(gate), get(gate)];
+  go();
+  assert.deepEqual((await Promise.all(both)).flatMap(r => r.issues.map(i => i.reason)), ["size"]);
+});
+
+test("off counts even while attachments are disabled", async t => {
+  const s = await setup(t);
+  await s.chat.receive(ask(owner, { attachments: [file(lobby)] }));
+  await until(() => s.prompts.length === 1);
+  const { token } = s.lines()[0].attachments[0];
+  assert.ok(s.files.open(token));
+  const bare = new GuildChat(s.db, { put: async () => ({}) } as never, { owner: owner.id, bot: self.id, pace: 5, turn: async () => ({}),
+    ended: async () => false, notify: async () => {}, report: () => {} });
+  await bare.receive(event(owner, "!guild off"));
+  await bare.receive(event(owner, "!guild on"));
+  await bare.close();
+  assert.throws(() => s.files.open(token), { reason: "expired" });
+});
+
+test("media access alone starts nothing: no download, no turn, no trace in a later one", async t => {
+  const s = await setup(t);
+  setAccess(s.db, server, artist.id, "media", true);
+  const files = () => ({ attachments: [file(lobby)] });
+  const mine = event(self, "earlier");
+  for (const e of [ask(artist, files()), event(artist, "ping reply", { ...files(), mentions: [self], referenced_message: mine }),
+    event(artist, "quiet reply", { ...files(), referenced_message: mine }), ask(guest, files()),
+    ask(artist, { referenced_message: event(artist, "earlier", files()) })]) await s.chat.receive(e);
+  await sleep(80);
+  assert.deepEqual([s.prompts.length, s.cdn.urls.length], [0, 0]);
+  const e = event(guest, "ordinary");
+  await s.chat.receive(e);
+  await until(() => s.prompts.length === 1);
+  assert.deepEqual(s.lines().map((l: { id: string }) => l.id), [e.id]);
+});
+
+test("another bot with wake access wakes the coordinator, but its files stay closed", async t => {
+  const s = await setup(t);
+  const pal = { id: "920000000000000002", bot: true };
+  // /access refuses media for bots. Even a stray grant must not count.
+  for (const scope of ["wake", "media"] as const) setAccess(s.db, server, pal.id, scope, true);
+  const e = ask(pal, { attachments: [file(lobby)], referenced_message: event(pal, "earlier", { attachments: [file(lobby)] }) });
+  await s.chat.receive(e);
+  await until(() => s.prompts.length === 1);
+  assert.equal(s.lines()[0].id, e.id);
+  assert.equal(s.lines()[0].files, 1);
+  assert.ok(!("attachments" in s.lines()[0]));
+  assert.equal(s.cdn.urls.length, 0);
+  s.stage("a.png", await png());
+  assert.equal((await s.call("guild_reply", { message: e.id, text: "here", files: ["a.png"] })).status, "refused");
+  assert.equal((await s.call("guild_reply", { message: e.id, text: "words" })).status, "queued");
+  await until(() => s.posts.length === 1);
+  assert.equal(s.posts[0]!.files, undefined);
+});
+
+test("losing wake during or after a download drops the message and its files", async t => {
+  const s = await setup(t);
+  trust(s.db);
+  let go = () => {};
+  s.cdn.gate = new Promise(done => { go = done; });
+  await s.chat.receive(ask(artist, { attachments: [file(lobby)] }));
+  await until(() => s.cdn.urls.length === 1);
+  setAccess(s.db, server, artist.id, "wake", false);
+  s.chat.dropRevoked(server, artist.id);
+  go();
+  await sleep(60);
+  assert.equal(s.prompts.length, 0, "a finished download wakes nothing");
+  assert.deepEqual(readdirSync(join(s.dir, "private-media")), []);
+
+  trust(s.db);
+  s.turn.busy = true;
+  await s.chat.receive(ask(artist, { attachments: [file(lobby)] }));
+  await until(() => s.db.prepare("SELECT COUNT(*) AS n FROM media.files").get()!.n === 1);
+  setAccess(s.db, server, artist.id, "wake", false);
+  s.chat.dropRevoked(server, artist.id);
+  s.turn.busy = false;
+  await until(() => !s.db.prepare("SELECT 1 FROM media.files WHERE expires>0").get());
+  await sleep(40);
+  assert.equal(s.prompts.length, 0);
+});
+
+test("a message pushed out of a busy channel takes its files with it", async t => {
+  const s = await setup(t);
+  trust(s.db);
+  s.turn.busy = true;
+  await s.chat.receive(ask(artist, { attachments: [file(lobby)] }));
+  await until(() => s.db.prepare("SELECT COUNT(*) AS n FROM media.files WHERE expires>0").get()!.n === 1);
+  await sleep(20);
+  for (let i = 0; i < 24; i++) await s.chat.receive(ask(owner));
+  assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM media.files WHERE expires>0").get()!.n, 0);
+});
+
+test("a revoke stops an upload discord.js is holding for a rate limit, and posts the words", async t => {
+  const s = await setup(t);
+  trust(s.db);
+  const e = ask(artist);
+  await s.chat.receive(e);
+  await until(() => s.prompts.length === 1);
+  s.stage("drawing.png", await png());
+  const draft = await s.files.prepare(["drawing.png"], "Here", true);
+  await s.chat.close();
+  const kinds: string[] = [];
+  const rest = new REST({ retries: 0, makeRequest: (async (_: string, init: RequestInit) => {
+    init.signal?.throwIfAborted();
+    if (init.method === "PUT") return Response.json([]);
+    kinds.push(init.body instanceof FormData ? "files" : "text");
+    return kinds.length === 1 ? new Response(JSON.stringify({ retry_after: 0.3, global: false }), { status: 429,
+      headers: { "retry-after": "0.3", "content-type": "application/json" } }) : Response.json({ id: "960000000000000900" });
+  }) as never }).setToken("synthetic");
+  const chat = new GuildChat(s.db, rest, { owner: owner.id, bot: self.id, pace: 5, turn: async () => ({}), ended: async () => false,
+    notify: async () => {}, report: () => {}, attachments: s.files });
+  assert.equal(queuePost(s.db, e.id, "reply", "Here", { files: { ...draft, turn: turnKey(s.db) } }).status, "queued");
+  await until(() => kinds.length === 1);
+  setAccess(s.db, server, artist.id, "media", false);
+  chat.recheck();
+  await until(() => kinds.length === 2);
+  await sleep(50);
+  await chat.close();
+  assert.deepEqual(kinds, ["files", "text"]);
+});
+
+test("originals received before an upgrade stay refused after they expire", async t => {
+  const s = await setup(t);
+  const secret = await png("blue"), stored = await png("green");
+  await s.private(secret);
+  s.db.prepare("INSERT INTO media.files VALUES ('97f7ae4c-6ee4-4b4d-9d2a-1f0f0a3f7d11',NULL,NULL,'image/png',?,?)").run(stored, Date.now() + 1000);
+  s.db.exec("DROP TABLE media.originals; DETACH DATABASE media");
+  const upgraded = new Attachments(s.db, join(s.dir, "conversation.sqlite"), true);
+  s.db.exec("UPDATE media.files SET expires=0");
+  upgraded.clean();
+  for (const data of [secret, stored]) {
+    s.stage("renamed.png", data);
+    await assert.rejects(upgraded.prepare(["renamed.png"], "", true), { reason: "original" });
+  }
+});
+
+test("off during a preview keeps its result back", async t => {
+  const s = await setup(t);
+  await s.chat.receive(ask(owner, { attachments: [file(lobby)] }));
+  await until(() => s.prompts.length === 1);
+  const pending = s.files.read(s.lines()[0].attachments[0].token, 0);
+  await s.chat.receive(event(owner, "!guild off"));
+  await assert.rejects(pending, { reason: "expired" });
+});
+
+test("no signed Discord file link passes the secret filter", () => {
+  for (const kind of ["attachments", "ephemeral-attachments"]) assert.ok(sensitive("https://cdn.discordapp.com/" + kind + "/1/2/x.png?ex=1"));
+});
+
+test("a revoked person's slow download doesn't hold up anyone else", async t => {
+  const s = await setup(t);
+  trust(s.db);
+  let go = () => {};
+  s.cdn.gate = new Promise(done => { go = done; });
+  await s.chat.receive(ask(artist, { attachments: [file(lobby), file(lobby)] }));
+  const e = ask(owner);
+  await s.chat.receive(e);
+  await sleep(40);
+  assert.equal(s.prompts.length, 0);
+  setAccess(s.db, server, artist.id, "wake", false);
+  s.chat.dropRevoked(server, artist.id);
+  await until(() => s.prompts.length === 1);
+  assert.deepEqual(s.lines().map((l: { id: string }) => l.id), [e.id]);
+  go();
+  await sleep(40);
+  assert.equal(s.cdn.urls.length, 1);
+});

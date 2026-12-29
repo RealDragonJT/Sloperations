@@ -11,6 +11,9 @@ const reasons = {
   document: "No text preview. The original is intact. Use open_attachment.",
   localOnly: "Native video needs a confirmed MP4 or WebM clip that is not labeled as audio. Use inspect_video or open_attachment locally.",
   expired: "Attachment unavailable or expired. Reattach the original.",
+  size: "Server chat files are limited to 100 MiB each and 1 GiB a day. Send a smaller copy.",
+  scope: "Not available during a server chat turn. In an owner DM, try again in a few seconds.",
+  original: "This is an original someone sent. It can't be posted to a server.",
   storage: "Temporary storage unavailable. Try again later.",
   selection: "Choose a time within the clip and an available track. For standalone audio use the audio view.",
   videoInvalid: "No media preview. The original is intact. Use open_attachment.",
@@ -30,4 +33,5 @@ export function issue(index: number, error: unknown) {
   return { index, reason: safe.reason, status, message: safe.message };
 }
 export type Issue = ReturnType<typeof issue>;
-export type Intake = { prompt: string; issues: Issue[] };
+export type Received = { index: number; token: string; type: string; ext?: string; bytes: number };
+export type Intake = { prompt: string; note?: string; files?: Received[]; issues: Issue[] };

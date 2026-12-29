@@ -3,10 +3,12 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { accessTable, allowed, available, commands } from "./access.js";
-import type { Message } from "./discord.js";
+import type { Attachments } from "./attachments.js";
+import { attached, type Message } from "./discord.js";
 import type { Decide } from "./guild-decisions.js";
 import { transaction } from "./handoffs.js";
-import { sensitive } from "./media.js";
+import { issue, type Received } from "./intake.js";
+import { sensitive, type Upload } from "./media.js";
 
 type User = { id: string; username?: string; global_name?: string | null; bot?: boolean };
 export type GuildEvent = Omit<Message, "author"> & {
@@ -23,12 +25,16 @@ type Line = {
   from: { id: string; name: string; kind: Kind };
   text: string;
   files?: number;
+  attachments?: Received[];
+  unavailable?: string[];
   replyTo?: { id: string; from: string; text?: string };
 };
 type Room = {
   guild: string; lines: Line[]; timer?: NodeJS.Timeout;
   addressed: Set<string>; // Waiting messages to the coordinator from anyone with wake access.
   ordinary: Map<string, boolean>; // Other waiting messages that can wake it, and whether the decider passed them.
+  loading: Set<string>; // Messages whose files are still arriving.
+  note: string;
 };
 type Options = {
   owner: string;
@@ -41,6 +47,7 @@ type Options = {
   // The role Discord gives the bot in a server. A ping to it is a ping to the bot.
   role?: (guild: string) => string | undefined;
   decide?: Decide;
+  attachments?: Pick<Attachments, "receive" | "expire" | "forget" | "take" | "discard">;
   pace?: number;
 };
 
@@ -69,18 +76,40 @@ export const guildTables = `
     action TEXT NOT NULL, value TEXT, sent INTEGER
   );
   ${accessTable}
+  CREATE TABLE IF NOT EXISTS guild_offs (guild TEXT PRIMARY KEY, at INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS guild_uploads (id TEXT PRIMARY KEY, count INTEGER NOT NULL, user TEXT);
+  CREATE TABLE IF NOT EXISTS guild_askers (message TEXT PRIMARY KEY, asker TEXT NOT NULL);
 `;
 
 // A server turn sees and changes only its own channel. Owner DMs have no such row.
-const inScope = `${available} AND NOT EXISTS (SELECT 1 FROM guild_turn AS turn
-  WHERE turn.guild<>guild_posts.guild OR turn.channel<>guild_posts.channel)`;
+const inScope = (table: "guild_posts" | "guild_messages") => `${available} AND NOT EXISTS (SELECT 1 FROM guild_turn AS turn
+  WHERE turn.guild<>${table}.guild OR turn.channel<>${table}.channel)`;
 
 type Action = "reply" | "react" | "edit" | "delete";
+type Files = { attach: (job: string, now: number) => void; count: number; turn: string };
+// "@" can't appear in the IDs that tools accept, so no owner delivery can name this.
+const job = (id: unknown) => "guild@" + id;
+
+// During a server turn, files go only to someone trusted with media. Without one the owner is
+// directing this, and may answer any message. Returns who must keep that trust.
+function recipient(db: DatabaseSync, message: string, guild: string) {
+  if (!db.prepare("SELECT 1 FROM guild_turn").get()) return { user: null };
+  const row = db.prepare("SELECT asker FROM guild_askers WHERE message=?").get(message);
+  if (!row) return;
+  const { id, kind } = JSON.parse(String(row.asker)) as Line["from"];
+  return (kind === "owner" || kind === "person") && allowed(db, guild, id, "media") ? { user: id } : undefined;
+}
+
+// Preparing files takes a while. A reply counts only in the turn that asked for it.
+export function turnKey(db: DatabaseSync) {
+  return JSON.stringify(db.prepare("SELECT guild,channel,latest FROM guild_turn").get() ?? null);
+}
 
 // Called by the coordinator's tools. The message ID alone picks the destination. Replies
-// and reactions need a message the bridge received. Edits and deletions need
+// and reactions need a message the bridge received, in a server turn only from its channel. Edits and deletions need
 // one it posted through guild_reply.
-export function queuePost(db: DatabaseSync, message: string, action: Action, value: string | null = null) {
+export function queuePost(db: DatabaseSync, message: string, action: Action, value: string | null = null,
+                          extra: { files?: Files } = {}) {
   if (action === "react") {
     value = [value, value + "\uFE0F"].find(emoji => emojiPattern.test(emoji!)) ?? null;
     if (!value) return { status: "refused", reason: "Use one standard emoji." };
@@ -89,23 +118,33 @@ export function queuePost(db: DatabaseSync, message: string, action: Action, val
   }
   return transaction(db, () => {
     const own = action === "edit" || action === "delete";
-    const target = db.prepare(`SELECT guild,channel FROM ${own ? "guild_posts" : "guild_messages"}
-      JOIN guilds USING(guild) WHERE message=? AND ${own ? inScope : available}`).get(message);
+    const table = own ? "guild_posts" : "guild_messages";
+    const target = db.prepare(`SELECT guild,channel FROM ${table} JOIN guilds USING(guild) WHERE message=? AND ${inScope(table)}`).get(message);
     if (!target) {
       return { status: "refused", reason: own ? "Not one of your messages in this channel, or server chat is off."
-        : "Unknown message, or server chat is off." };
+        : "Unknown message in this channel, or server chat is off." };
+    }
+    const { files } = extra;
+    if (files && files.turn !== turnKey(db)) return { status: "refused", reason: "That turn is over." };
+    const to = files && recipient(db, message, String(target.guild));
+    if (files && !to) {
+      return { status: "refused", reason: "Files can only answer someone with media access. Reply with text." };
     }
     // An edit can be repeated. Everything else happens once per message.
     const id = [message, action, action === "react" ? value : action === "edit" ? randomUUID() : ""].join(":");
     const added = db.prepare("INSERT OR IGNORE INTO guild_outbox VALUES (?,?,?,?,?,?,NULL)")
       .run(id, target.guild!, target.channel!, message, action, value);
+    if (added.changes && files) {
+      files.attach(job(id), Date.now());
+      db.prepare("INSERT OR REPLACE INTO guild_uploads VALUES (?,?,?)").run(id, files.count, to!.user);
+    }
     return { status: added.changes ? "queued" : "duplicate" };
   });
 }
 
 export function recentPosts(db: DatabaseSync) {
   return db.prepare(`SELECT message,channel,answered FROM guild_posts JOIN guilds USING(guild)
-    WHERE ${inScope} ORDER BY at DESC LIMIT 10`).all();
+    WHERE ${inScope("guild_posts")} ORDER BY at DESC LIMIT 10`).all();
 }
 
 type Row = { id: string; guild: string; channel: string; message: string; action: Action; value: string | null };
@@ -116,8 +155,10 @@ export class GuildChat {
   private flushing: Promise<void> | undefined;
   private poll: NodeJS.Timeout;
   private stopping = false;
-  private sending: { guild: string; abort: AbortController } | undefined;
+  private sending: { guild: string; abort: AbortController; user?: string } | undefined;
   private readonly pace: number;
+  private readonly closing = new AbortController();
+  private intakes = new Set<Promise<void>>();
   private registering = Promise.resolve();
 
   constructor(private db: DatabaseSync, private rest: Pick<REST, "get" | "post" | "put" | "patch" | "delete">, private options: Options) {
@@ -185,39 +226,92 @@ export class GuildChat {
     this.db.prepare("DELETE FROM guild_messages WHERE at<?").run(Date.now() - 86400000);
     if (!this.db.prepare("INSERT OR IGNORE INTO guild_messages VALUES (?,?,?,?)")
       .run(event.id, guild, event.channel_id, Date.now()).changes) return;
+    const line = this.line(event);
+    this.db.exec("DELETE FROM guild_askers WHERE message NOT IN (SELECT message FROM guild_messages); DELETE FROM guild_uploads WHERE id NOT IN (SELECT id FROM guild_outbox)");
+    this.db.prepare("INSERT OR REPLACE INTO guild_askers VALUES (?,?)").run(event.id, JSON.stringify(line.from));
 
     let room = this.rooms.get(event.channel_id);
-    if (!room) this.rooms.set(event.channel_id, room = { guild, lines: [], addressed: new Set(), ordinary: new Map() });
-    room.lines.push(this.line(event));
-    if (addressed) room.addressed.add(event.id);
+    if (!room) this.rooms.set(event.channel_id, room = { guild, lines: [], addressed: new Set(), ordinary: new Map(),
+      loading: new Set(), note: "" });
+    room.lines.push(line);
+    if (addressed) {
+      room.addressed.add(event.id);
+      const intake = this.load(event, room, line).catch(() => this.options.report("Server attachments skipped"))
+        .finally(() => { this.intakes.delete(intake); });
+      this.intakes.add(intake);
+    }
     // A webhook feed is only background. Bots are ordinary participants.
     else if (!event.webhook_id) room.ordinary.set(event.id, false);
     // Drop old background first, so a busy channel can't push out a message to the coordinator.
     const extra = room.lines.length > 12 ? room.lines.findIndex(line => !room.addressed.has(line.id)) : -1;
-    if (extra >= 0) this.forget(room, room.lines[extra]!.id);
-    else if (room.lines.length > 24) this.forget(room, room.lines[0]!.id);
+    if (extra >= 0) this.forget(room, room.lines[extra]!);
+    else if (room.lines.length > 24) this.forget(room, room.lines[0]!);
     if (addressed || !event.webhook_id) this.schedule(event.channel_id, room, this.pace * 1.5);
   }
 
-  private forget(room: Room, id: string) {
-    room.lines = room.lines.filter(line => line.id !== id);
-    for (const ids of [room.addressed, room.ordinary]) ids.delete(id);
+  private forget(room: Room, line: Line) {
+    room.lines = room.lines.filter(other => other !== line);
+    for (const ids of [room.addressed, room.ordinary]) ids.delete(line.id);
+    this.withdraw(room, line);
   }
 
   // Call when someone loses wake access. Forgets their waiting messages to the coordinator.
   dropRevoked(guild: string, user: string) {
-    for (const room of this.rooms.values()) {
+    for (const [channel, room] of this.rooms) {
       if (room.guild !== guild) continue;
-      for (const { id, from } of room.lines) if (from.id === user && room.addressed.has(id)) this.forget(room, id);
+      for (const line of room.lines) if (line.from.id === user && room.addressed.has(line.id)) this.forget(room, line);
+      this.schedule(channel, room, this.pace); // Others may have been waiting for these files.
     }
+  }
+
+  // Ends access to files that came with a waiting message.
+  private withdraw(room: Room, line: Line) {
+    room.loading.delete(line.id);
+    this.options.attachments?.expire((line.attachments ?? []).map(file => file.token));
+    delete line.attachments;
+  }
+
+  // Only for messages that may wake the coordinator. Their author also needs media access. Fetches
+  // the message's files, and those on their own earlier message it replies to. The channel's turn
+  // waits, but files never wake anything themselves.
+  private async load(event: GuildEvent, room: Room, line: Line) {
+    const { attachments, report } = this.options;
+    const parent = event.referenced_message;
+    const files = [...attached(event), ...(parent && !parent.webhook_id && parent.author.id === event.author.id
+      ? attached({ ...parent, channel_id: event.channel_id }) : [])];
+    if (!attachments || !files.length || event.author.bot) return; // Bots can have wake access, never media.
+    const live = () => !this.stopping && this.rooms.get(event.channel_id) === room && room.lines.includes(line) &&
+      allowed(this.db, room.guild, event.author.id, "wake") && allowed(this.db, room.guild, event.author.id, "media");
+    if (!live()) return;
+    room.loading.add(event.id);
+    const scope = { guild: room.guild, channel: event.channel_id, live, signal: this.closing.signal };
+    const intake = await attachments.receive(files, event.channel_id, undefined, scope)
+      .catch(() => ({ files: [], note: "", issues: [issue(1, null)] }));
+    room.loading.delete(event.id);
+    const received = intake.files ?? [];
+    // Access or the server setting may have changed meanwhile.
+    if (!live()) {
+      attachments.expire(received.map(file => file.token));
+    } else {
+      if (received.length) {
+        line.attachments = received;
+        room.note = intake.note ?? "";
+      }
+      if (intake.issues.length) line.unavailable = intake.issues.map(e => "File " + e.index + ": " + e.message);
+      for (const e of intake.issues) report("Server attachment rejected " + JSON.stringify({ index: e.index, reason: e.reason, status: e.status }));
+    }
+    if (this.rooms.get(event.channel_id) === room && !this.stopping) this.schedule(event.channel_id, room, this.pace);
   }
 
   private set(guild: string, on: boolean) {
     transaction(this.db, () => {
       this.db.prepare("INSERT OR REPLACE INTO guilds VALUES (?,?)").run(guild, Number(on));
       if (on) return;
+      this.db.prepare("INSERT OR REPLACE INTO guild_offs VALUES (?,?)").run(guild, Date.now());
+      this.options.attachments?.forget(guild);
       this.db.prepare("DELETE FROM guild_outbox WHERE guild=?").run(guild);
       this.db.prepare("DELETE FROM guild_messages WHERE guild=?").run(guild);
+      this.db.exec("DELETE FROM guild_askers WHERE message NOT IN (SELECT message FROM guild_messages); DELETE FROM guild_uploads WHERE id NOT IN (SELECT id FROM guild_outbox)");
     });
     this.register(guild);
     if (on) return;
@@ -230,6 +324,12 @@ export class GuildChat {
     }
   }
 
+  // After a revoke. discord.js can also hold an upload back, so stop it here. The words are still posted.
+  recheck() {
+    const { guild, user, abort } = this.sending ?? {};
+    if (guild && user && !allowed(this.db, guild, user, "media")) abort!.abort();
+  }
+
   // Messages that arrive close together, or during another turn, share one turn.
   private schedule(channel: string, room: Room, ms: number) {
     room.timer ??= setTimeout(() => {
@@ -240,7 +340,7 @@ export class GuildChat {
   }
 
   private async visit(channel: string, room: Room) {
-    const current = () => this.rooms.get(channel) === room && this.enabled(room.guild) && room.lines.length > 0;
+    const current = () => this.rooms.get(channel) === room && this.enabled(room.guild) && room.lines.length > 0 && !room.loading.size;
     if (!current()) return;
     if (!wakes(room)) {
       const judged = [...room.ordinary.keys()]; // More can arrive meanwhile.
@@ -263,8 +363,12 @@ export class GuildChat {
         room.ordinary.clear();
         room.addressed.clear();
         this.db.prepare("INSERT OR REPLACE INTO guild_turn VALUES (1,?,?,?,NULL)").run(room.guild, channel, latest);
+        for (const line of room.lines) {
+          if (line.attachments && !allowed(this.db, room.guild, line.from.id, "media")) this.withdraw(room, line);
+        }
+        const note = room.lines.some(line => line.attachments) ? room.note : "";
         // Only what the coordinator hasn't seen. The conversation already holds the rest.
-        return guidance + JSON.stringify({ server: room.guild, channel, you: this.options.bot, messages: room.lines.splice(0) });
+        return guidance + note + JSON.stringify({ server: room.guild, channel, you: this.options.bot, messages: room.lines.splice(0) });
       });
       if (!composed) {
         if (current() && (room.addressed.size || room.ordinary.size)) this.schedule(channel, room, this.pace * 5);
@@ -320,7 +424,21 @@ export class GuildChat {
           await sleep(this.pace * 2 ** attempt);
         }
       }
+      if (row.action === "reply") {
+        this.options.attachments?.discard(job(row.id));
+        this.db.prepare("DELETE FROM guild_uploads WHERE id=?").run(row.id);
+      }
     }
+  }
+
+  // prepare() keeps the whole set within one request.
+  private files(id: string, guild: string): Upload[] | undefined {
+    const upload = this.db.prepare("SELECT count,user FROM guild_uploads WHERE id=?").get(id);
+    if (!upload) return;
+    if (upload.user !== null && !allowed(this.db, guild, String(upload.user), "media")) return [];
+    if (upload.user !== null) this.sending!.user = String(upload.user);
+    try { return [...this.options.attachments!.take(job(id), Number(upload.count), Date.now())].flatMap(batch => batch.files); }
+    catch { return []; }
   }
 
   // Every request is safe to repeat. Discord ignores a second reply with the same nonce.
@@ -330,10 +448,24 @@ export class GuildChat {
     if (action === "react") {
       await this.rest.put(Routes.channelMessageOwnReaction(channel, message, encodeURIComponent(value!)), { signal });
     } else if (action === "reply") {
-      const posted = await this.rest.post(Routes.channelMessages(channel), { signal, body: {
-        ...content, nonce: createHash("sha256").update(id).digest("hex").slice(0, 24), enforce_nonce: true,
+      const post = (text: string | null, files?: Upload[]) => this.rest.post(Routes.channelMessages(channel), { signal, files, body: {
+        ...content, content: text, nonce: createHash("sha256").update(id).digest("hex").slice(0, 24), enforce_nonce: true,
         message_reference: { message_id: message, channel_id: channel, guild_id: guild, fail_if_not_exists: true },
-      } }) as { id: string };
+      } }) as Promise<{ id: string }>;
+      const files = this.files(id, guild);
+      const textOnly = () => {
+        this.options.report("Server chat files not posted");
+        delete this.sending!.user;
+        const note = "\n-# A file couldn't be attached.";
+        return post(value && value.length + note.length <= 2000 ? value + note : value);
+      };
+      const missing = files && !files.length;
+      if (missing && !value) throw Object.assign(new Error("Nothing to post"), { status: 400 });
+      const posted = missing ? await textOnly() : await post(value, files).catch(error => {
+        // Too large for this server, or the bot can't attach files there. Keep the words.
+        if (!files || !value || ![400, 403, 413].includes(error?.status) || !live()) throw error;
+        return textOnly();
+      });
       this.db.prepare("INSERT OR IGNORE INTO guild_posts VALUES (?,?,?,?,?)").run(posted.id, guild, channel, message, Date.now());
     } else {
       // Discord lets moderators delete anyone's message. Check whose this is first.
@@ -378,6 +510,7 @@ export class GuildChat {
     this.stopping = true;
     clearInterval(this.poll);
     for (const room of this.rooms.values()) clearTimeout(room.timer);
-    await Promise.all([this.flushing, this.registering]);
+    this.closing.abort();
+    await Promise.all([this.flushing, this.registering, ...this.intakes]);
   }
 }

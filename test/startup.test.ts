@@ -99,3 +99,16 @@ test("restarting without coordinator tools also withdraws server chat", { timeou
   assert.equal(queuePost(db, message, "react", "👍").status, "refused");
   db.close();
 });
+
+test("without server chat the bridge still ends a server turn left behind", { timeout: 40000 }, async t => {
+  const { code, out, file } = await run(t, {}, path => {
+    const db = openStore(path, "test", { userId: "930000000000000001", dmChannelId: "950000000000000001", project: "test",
+      bot: "920000000000000001" }, policy({ COORDINATOR_GUILDS: "true" }));
+    db.exec("INSERT INTO guild_turn VALUES (1,'1','1',0,'gone')");
+    db.close();
+  });
+  assert.equal(code, 0, out);
+  const db = new DatabaseSync(file);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM guild_turn").get()!.n, 0);
+  db.close();
+});
