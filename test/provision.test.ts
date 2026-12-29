@@ -81,13 +81,15 @@ test("incorrect bot, owner, server name and ambiguous layouts fail before writin
 test("dry run, private channels, scoped nickname, per-channel hooks and repeatability", async () => {
   const f = fixture();
   const preview = await provision(f.api, target, layout, []);
-  assert.equal(preview.changes.length, 32);
+  assert.equal(preview.changes.length, 20);
   assert.equal(f.writes.length, 0);
   const result = await provision(f.api, target, layout, apply);
   assert.deepEqual(result.changes, preview.changes);
-  assert.equal(f.channels.length, 19);
-  assert.equal(f.hooks.length, 12);
-  assert.equal(Object.keys(result.manifest.routes).length, 15);
+  assert.equal(f.channels.length, 11);
+  assert.equal(f.hooks.length, 8);
+  assert.equal(Object.keys(result.manifest.routes).length, 8);
+  assert.equal(result.manifest.routes.one?.forum, true);
+  assert.equal(result.manifest.routes.completed, undefined);
   assert.ok(!JSON.stringify(result.manifest).includes("sensitive"));
   for (const c of f.channels) {
     assert.deepEqual(c.permission_overwrites, [
@@ -114,8 +116,8 @@ test("a channel from another server cannot receive a webhook", async () => {
   assert.equal(f.hooks.length, 0);
   assert.equal(f.channels.length, 2);
   await provision(f.api, target, layout, apply);
-  assert.equal(f.channels.length, 19);
-  assert.equal(f.hooks.length, 12);
+  assert.equal(f.channels.length, 11);
+  assert.equal(f.hooks.length, 8);
 });
 
 test("unexpected access and foreign hooks block the entire plan before writes", async () => {

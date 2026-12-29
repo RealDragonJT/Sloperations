@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type { Bridge } from "./bridge.js";
 import type { Notice, Publish } from "./publish.js";
@@ -12,14 +11,37 @@ export type Machine = {
   threads?: Record<string, string>;
   shareQuestions?: boolean;
   questionChannels?: string[];
+  forums?: import("./forums.js").ForumPolicy;
   // Runtime-only routing hints. Never used by question panels.
   discovered?: Record<string, string>;
 };
-type Row = Awaited<ReturnType<T3["threads"]>>["threads"][number];
-type Tracking = { watermark: number; active: Row[]; online?: boolean; baselineComplete?: boolean; label?: string };
+export type Row = Awaited<ReturnType<T3["threads"]>>["threads"][number];
+type Task = Row & { slug: string; since: number; work?: string };
+type Tracking = { watermark: number; active: Task[]; blocked?: Task[]; online?: boolean; label?: string };
 const live = ["queued", "preparing", "starting", "running", "waiting"];
-const isActive = (row: Row) => row.waiting || live.includes(row.status);
-const green = 0x38bd91, blue = 0x609cff, red = 0xf16969, amber = 0xf5bd58, gray = 0x919baa;
+export const isActive = (row: Row) => row.waiting || live.includes(row.status);
+
+export function project(m: Machine, r: Row) {
+  for (const [map, id] of [[m.threads, r.thread], [m.projects, r.project], [m.discovered, r.project]] as const) {
+    if (map && Object.hasOwn(map, id)) return map[id]!;
+  }
+  return "miscellaneous";
+}
+
+export function visible(m: Machine, r: Row) {
+  if (r.delegated || r.hidden || !r.title) return false;
+  if (m.threads && Object.hasOwn(m.threads, r.thread)) return true;
+  return r.personal && !/\b(benchmarks?|bench|smoke[- ]?test|temporary|temp|automation|automated|subagent|canary|reviewer)\b|^(?:test\b|review\b|\[test\]|code review)|\b(?:pr|code) review\b/i.test(r.title);
+}
+
+export function link(environment: string, thread: string) {
+  return "https://app.t3.codes/threads/" + encodeURIComponent(environment) + "/" + encodeURIComponent(thread);
+}
+
+export function safe(text: string) {
+  return /-----BEGIN .*PRIVATE KEY|(?:password|secret|api[_-]?key|token)\s*["']?\s*[:=]\s*\S+|\b(?:Bearer\s+\S+|gh[pousr]_\w{20,}|sk-[\w-]{16,})|\/api\/webhooks\/\d+\//i.test(text)
+    ? "Sensitive content omitted. Open in T3." : text;
+}
 
 export function machines(list: Machine[], local: string) {
   if (!Array.isArray(list) || !list.some(m => m.alias === local) ||
@@ -39,7 +61,7 @@ export function machines(list: Machine[], local: string) {
 
 // Combine a complete active set with recent outcomes. A partial snapshot is
 // never evidence that a question closed or a machine has no active tasks.
-async function scan(t3: T3, previous?: Tracking) {
+async function scan(t3: T3) {
   const rows = new Map<string, Row>();
   for (const statuses of [live, undefined]) {
     let cursor: number | undefined;
@@ -49,8 +71,6 @@ async function scan(t3: T3, previous?: Tracking) {
         const found = rows.get(row.thread);
         if (!found || row.updated >= found.updated) rows.set(row.thread, row);
       }
-      // Older databases only recorded the first page. Backfill them once too.
-      if (!statuses && previous?.baselineComplete && page.threads.some(r => r.updated < previous.watermark)) break;
       cursor = page.next ?? undefined;
     } while (cursor !== undefined);
   }
@@ -90,8 +110,9 @@ export class Router {
 
   // One sequential worker. Only acknowledge the version actually delivered.
   async flush() {
+    this.overviews();
     let failed = false;
-    const rows = this.db.prepare("SELECT * FROM cards WHERE dirty=1 ORDER BY rowid").all() as
+    const rows = this.db.prepare("SELECT * FROM cards WHERE dirty=1 AND (key LIKE 'operation:%' OR key IN ('overview','attention')) ORDER BY rowid").all() as
       { key: string; channel: string; message: string | null; payload: string }[];
     for (const r of rows) {
       try {
@@ -109,162 +130,110 @@ export class Router {
     collect(directory, (key, channel, notice) => this.queue(key, channel, notice));
   }
 
-  // Drop undelivered cards instead of announcing obsolete work. Delivered
-  // messages keep their IDs for retries and for a route that moves back.
-  private retireCards(key: string, title: string, description: string, currentProject?: string) {
-    const rows = this.db.prepare("SELECT channel,message,payload FROM cards WHERE key=?").all(key);
-    for (const row of rows) {
-      const channel = String(row.channel);
-      if (channel === "completed" || channel === "failures") continue;
-      if (currentProject && [currentProject, "active-tasks", "needs-attention"].includes(channel)) continue;
-      if (!row.message) {
-        this.db.prepare("DELETE FROM cards WHERE key=? AND channel=?").run(key, channel);
-        continue;
-      }
-      const { identity } = JSON.parse(String(row.payload)) as Notice;
-      this.queue(key, channel, { identity, title, description, color: gray });
-    }
-  }
-
   inventory(members: Machine[]) {
     const present = new Set(members.map(m => m.environmentId));
-    const summary = members.map(m => m.alias + " · " +
-      (m.discovered ? Object.keys(m.discovered).length + " projects" : "inventory pending"));
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      // hosts.alias stores the environment ID. Read persisted snapshots so
-      // links removed while this process was stopped are reconciled too.
-      for (const saved of this.db.prepare("SELECT alias,snapshot FROM hosts").all()) {
-        const id = String(saved.alias);
-        if (present.has(id)) continue;
-        const old: Tracking = JSON.parse(String(saved.snapshot));
-        const title = (old.label ?? "T3 source") + " · Inactive";
-        const reason = "Monitoring stopped. The final task status is unknown.";
-        for (const row of old.active) {
-          this.retireCards(JSON.stringify([id, row.thread, row.run]), title, reason);
-        }
-        this.retireCards("connection:" + id, title, "This source is no longer in the fleet.");
-        this.db.prepare("DELETE FROM hosts WHERE alias=?").run(id);
-        if (old.label) this.failures.delete(old.label);
+    for (const { alias } of this.db.prepare("SELECT alias FROM hosts").all()) {
+      if (!present.has(String(alias))) this.db.prepare("DELETE FROM hosts WHERE alias=?").run(String(alias));
+    }
+  }
+
+  private overviews() {
+    const active: string[] = [], attention: string[] = [];
+    for (const { alias, snapshot } of this.db.prepare("SELECT * FROM hosts ORDER BY alias").all()) {
+      const host: Tracking = JSON.parse(String(snapshot));
+      if (!host.label) continue;
+      if (host.online === false) {
+        attention.push("**" + host.label + "** · T3 unreachable after three checks");
+        continue;
       }
-      this.queue("inventory", "machine-status", { identity: "system", title: "T3 fleet",
-        description: summary.sort().join("\n").slice(0, 4000), color: blue });
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
+      for (const row of [...host.active, ...host.blocked ?? []]) {
+        if (!row.slug || !row.title) continue; // Old snapshots contain only redacted categories.
+        const url = link(String(alias), row.thread);
+        const title = safe(row.title).replace(/[\r\n[\]()<>@*_~`]/g, " ").slice(0, 90);
+        const head = "[" + title + "](" + url + ")\n" + row.slug + " · " + host.label;
+        if (isActive(row)) {
+          active.push(head + " · " + row.model.slice(0, 60) + " · <t:" + Math.floor(row.since / 1000) +
+            ":R>\n" + (row.waiting ? "Waiting for input" : row.work || row.status));
+        }
+        if (row.waiting || !isActive(row)) {
+          const question = row.waiting && this.questionUrl?.(host.label, row.thread);
+          attention.push(head + " · " + (question ? "[Answer in Discord](" + question + ")" :
+            row.waiting ? "Review in T3" : "Failed · check in T3"));
+        }
+      }
     }
-  }
-
-  online(host: string, count: number, revision?: string) {
-    this.queue("router", "activity-log", { identity: "coordinator", title: "Event routing enabled",
-      description: host + " · " + count + " configured T3 environments", color: blue });
-    if (revision && /^[a-f0-9]{40}$/.test(revision)) {
-      this.queue("release:" + revision, "deployments", { identity: "system", title: "Sloperations started",
-        description: host + " · Revision " + revision.slice(0, 8), color: green });
-    }
-  }
-
-  private run(m: Machine, row: Row) {
-    const key = JSON.stringify([m.environmentId, row.thread, row.run]);
-    const ref = createHash("sha256").update(key).digest("hex").slice(0, 7);
-    const project = (m.threads && Object.hasOwn(m.threads, row.thread) && m.threads[row.thread]) ||
-      (m.projects && Object.hasOwn(m.projects, row.project) && m.projects[row.project]) ||
-      (m.discovered && Object.hasOwn(m.discovered, row.project) && m.discovered[row.project]) || "miscellaneous";
-    const active = isActive(row);
-    const success = row.status === "completed";
-    const failed = row.status === "failed";
-    const [label, color] = row.waiting ? ["Needs attention", amber] as const
-      : active ? [row.status === "waiting" ? "Waiting" : "In progress", blue] as const
-      : success ? ["Completed", green] as const : failed ? ["Failed", red] as const
-      : [row.status === "ended" ? "No longer active" : "Stopped", gray] as const;
-    const link = row.waiting && this.questionUrl?.(m.alias, row.thread);
-    const notice: Notice = {
-      identity: row.provider === "claudeAgent" ? "claude" :
-        ["codex", "claude", "antigravity"].includes(row.provider) ? row.provider : "agent",
-      title: label + " · " + project,
-      description: (row.delegated ? "Delegated · " : "") + (row.category ?? "Agent task") +
-        " · " + m.alias + " · Run " + ref + (link ? "\n[View question](" + link + ")" :
-        row.waiting ? "\nCheck your DMs or open T3." : ""),
-      url: "https://app.t3.codes/threads/" + encodeURIComponent(m.environmentId) + "/" + encodeURIComponent(row.thread),
-      color,
+    const summary = (rows: string[], empty: string) => {
+      let text = "";
+      for (const [i, row] of rows.entries()) {
+        if (text.length + row.length > 3950) return text + "\n+" + (rows.length - i) + " more in T3";
+        text += (text ? "\n\n" : "") + row;
+      }
+      return text || empty;
     };
-    this.retireCards(key, "Moved · " + project, "Follow this task in #" + project + ".", project);
-    this.queue(key, project, notice);
-    this.queue(key, "active-tasks", notice, !active);
-    this.queue(key, "needs-attention", row.waiting ? notice :
-      { ...notice, title: "Closed · " + project }, !row.waiting);
-    if (!active && (success || failed)) this.queue(key, success ? "completed" : "failures", notice);
+    this.queue("overview", "active-tasks", { identity: "system", title: "Active tasks",
+      description: summary(active, "No active tasks."), color: 0x609cff }, !active.length);
+    this.queue("attention", "needs-attention", { identity: "system", title: "Needs attention",
+      description: summary(attention, "All clear."), color: attention.length ? 0xf5bd58 : 0x38bd91 }, !attention.length);
   }
 
-  private status(m: Machine, previous: Tracking | undefined, next: Tracking) {
-    if (previous?.online !== next.online) {
-      this.queue("connection:" + m.environmentId, "machine-status", {
-        identity: "system", title: m.alias + (next.online ? " · Connected" : " · Unreachable"),
-        description: next.online ? "T3 is responding." : "Three consecutive T3 syncs failed.",
-        color: next.online ? green : red,
-      });
-    }
+  private status(m: Machine, next: Tracking) {
     this.db.prepare("INSERT OR REPLACE INTO hosts VALUES (?,?)")
       .run(m.environmentId, JSON.stringify({ ...next, label: m.alias }));
   }
 
-  async sync(m: Machine, t3: T3, bridge?: Pick<Bridge, "reconcile">, excludeProject?: string) {
+  async sync(m: Machine, t3: T3, bridge?: Pick<Bridge, "reconcile">, excludeProject?: string,
+             mirror?: (rows: Row[]) => Promise<Map<string, { since: number; work?: string }>>) {
     const saved = this.db.prepare("SELECT snapshot FROM hosts WHERE alias=?").get(m.environmentId);
     const previous: Tracking | undefined = saved && JSON.parse(String(saved.snapshot));
     let rows: Row[];
     try {
-      rows = await scan(t3, previous?.watermark === -1 ? undefined : previous);
+      rows = (await scan(t3)).filter(r => r.project !== excludeProject);
       this.failures.delete(m.alias);
     } catch (error) {
       const count = (this.failures.get(m.alias) ?? 0) + 1;
       this.failures.set(m.alias, count);
-      if (count === 3) this.status(m, previous, { watermark: -1, active: [], ...previous, online: false });
+      if (count === 3) this.status(m, { watermark: -1, active: [], ...previous, online: false });
       throw error;
     }
-    const visible = rows.filter(r => r.project !== excludeProject);
-    const active = visible.filter(isActive);
-    // Resolve the bot message before queuing the attention card. An unavailable
-    // question must not prevent independent status updates from being recorded.
-    let questionsFailed = false;
-    if (bridge) {
-      try {
-        const pending: Input[] = [];
-        for (const r of active.filter(r => r.waiting)) {
-          const ids = await t3.pendingIds(r.thread);
-          for (const requestId of ids) pending.push({ threadId: r.thread, requestId, kind: "user_input" });
-          if (!ids.length) pending.push({ threadId: r.thread, requestId: "review/" + r.run, kind: "approval" });
-        }
-        await bridge.reconcile(m.alias, pending);
-      } catch { questionsFailed = true; }
-    }
-    const watermark = Math.max(previous?.watermark ?? 0, ...rows.map(r => r.updated));
+    let incomplete = false;
+    const progress = await mirror?.(rows).catch(() => { incomplete = true; return undefined; });
+    const active: Task[] = [], blocked: Task[] = [];
+    const lookup = this.db.prepare("SELECT run,status FROM observed WHERE environment=? AND thread=?");
+    const remember = this.db.prepare("INSERT OR REPLACE INTO observed VALUES (?,?,?,?)");
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      for (const old of previous?.active ?? []) {
-        if (!visible.some(r => r.thread === old.thread && r.run === old.run)) {
-          this.run(m, { ...old, status: "ended", waiting: false });
-        }
-      }
-      const remember = this.db.prepare("INSERT OR REPLACE INTO observed VALUES (?,?,?,?)");
-      const lookup = this.db.prepare("SELECT run,status FROM observed WHERE environment=? AND thread=?");
-      for (const row of visible) {
+      for (const row of rows.filter(r => visible(m, r))) {
+        const old = previous?.active.find(r => r.thread === row.thread && r.run === row.run);
+        const task = { ...row, slug: project(m, row), since: old?.since ?? row.updated, ...progress?.get(row.thread) };
+        if (isActive(row)) active.push(task);
         const known = lookup.get(m.environmentId, row.thread);
-        // Renaming an old thread can bump updatedAt without a new run.
-        const changed = known?.run !== row.run || known?.status !== row.status;
-        if (isActive(row) || (row.run && changed && previous && previous.watermark >= 0 &&
-            (known || previous.baselineComplete) &&
-            (previous.active.some(r => r.thread === row.thread && r.run === row.run) ||
-              row.updated > previous.watermark))) this.run(m, row);
-        if (changed) remember.run(m.environmentId, row.thread, row.run, row.status);
+        // A failure must survive another complete scan. Never page for a historical failure.
+        let status = row.status;
+        if (row.run && row.status === "failed" && previous?.online) {
+          if (known?.run === row.run && known.status === "unresolved") {
+            status = "unresolved";
+            blocked.push(task);
+          } else if (old || (known && known.run !== row.run) ||
+                     (!known && row.created > previous.watermark)) status = "unresolved";
+        }
+        if (known?.run !== row.run || known?.status !== status) remember.run(m.environmentId, row.thread, row.run, status);
       }
-      this.status(m, previous, { watermark, active, online: true, baselineComplete: true });
+      this.status(m, { watermark: Math.max(previous?.watermark ?? 0, ...rows.map(r => r.updated)), active, blocked, online: true });
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
-    if (questionsFailed) throw new Error("Question sync pending");
+    if (bridge) {
+      const pending: Input[] = [];
+      for (const r of active.filter(r => r.waiting)) {
+        const ids = await t3.pendingIds(r.thread);
+        for (const requestId of ids) pending.push({ threadId: r.thread, requestId, kind: "user_input" });
+        if (!ids.length) pending.push({ threadId: r.thread, requestId: "review/" + r.run, kind: "approval" });
+      }
+      await bridge.reconcile(m.alias, pending);
+    }
+    if (incomplete) throw new Error("Forum sync pending");
   }
 
   close() { this.db.close(); }

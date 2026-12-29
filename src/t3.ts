@@ -66,21 +66,6 @@ function simpleQuestion(questions: unknown[]): Question | null {
   return { id: q.id, question: q.question, options, allowCustomAnswer };
 }
 
-// Reduce untrusted titles to a fixed vocabulary at the transport boundary.
-// Never retain a title, prompt, path, branch or free-form provider output.
-function category(title: unknown) {
-  const text = typeof title === "string" ? title.slice(0, 300) : "";
-  if (/\b(review|audit|pull request|pr)\b/i.test(text)) return "Code review";
-  if (/\b(deploy\w*|release|rollout)\b/i.test(text)) return "Release work";
-  if (/\b(repair|fix\w*|debug\w*|bug|failure|crash)\b/i.test(text)) return "Troubleshooting";
-  if (/\b(test\w*|verify|verification|qa)\b/i.test(text)) return "Verification";
-  if (/\b(maintenance|updates?|upgrade\w*|backup\w*)\b/i.test(text)) return "Maintenance";
-  if (/\b(research|investigat\w*|explore|analy\w*)\b/i.test(text)) return "Investigation";
-  if (/\b(design|mockup\w*|ui|layout|prototype)\b/i.test(text)) return "Design";
-  if (/\b(implement\w*|add|build\w*|create|integrat\w*)\b/i.test(text)) return "Implementation";
-  return "Agent task";
-}
-
 export class T3 {
   constructor(private readonly call: Call, private readonly environmentId?: string) {}
 
@@ -240,7 +225,7 @@ export class T3 {
 
   async threads(statuses?: string[], cursor?: number) {
     const result = await this.tool("t3_thread_list", {
-      allProjects: true, includeSubagents: true, limit: 25, statuses, cursor,
+      allProjects: true, includeSubagents: false, archived: false, limit: 100, statuses, cursor,
     });
     if (!record(result) || !Array.isArray(result.threads) ||
         !(result.nextCursor === null || (typeof result.nextCursor === "number" &&
@@ -253,7 +238,11 @@ export class T3 {
           !nonempty(t.updatedAt) || !Number.isFinite(Date.parse(t.updatedAt)) ||
           typeof t.waitingForInput !== "boolean") throw new Error("Invalid thread");
       return { thread: t.threadId, project: t.projectId, run: t.latestRunId, status: t.status,
-        category: category(t.title), delegated: nonempty(t.parentThreadId),
+        title: nonempty(t.title) ? t.title : "", model: nonempty(t.model) ? t.model : "",
+        created: nonempty(t.createdAt) ? Date.parse(t.createdAt) : 0,
+        delegated: !!(t.parentThreadId || t.delegatedFrom || t.relationshipToParent === "subagent"),
+        hidden: !!(t.archivedAt || t.settled || t.snoozed || t.movedTo || t.readOnly),
+        personal: t.createdBy === "user" && (t.creationSource === "web" || t.creationSource === "mobile"),
         waiting: t.waitingForInput, updated: Date.parse(t.updatedAt),
         provider: nonempty(t.providerInstanceId) ? t.providerInstanceId : "" };
     });

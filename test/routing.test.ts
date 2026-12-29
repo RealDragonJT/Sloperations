@@ -13,7 +13,7 @@ import { T3 } from "../src/t3.js";
 const host = { alias: "desktop", environmentId: "remote", projects: { project: "example" } };
 const row = { threadId: ticket.threadId, latestRunId: "one", status: "running", projectId: "project",
   updatedAt: new Date(1000).toISOString(), waitingForInput: false, providerInstanceId: "codex",
-  title: "@everyone private title", link: "https://invalid.test" };
+  createdBy: "user", creationSource: "web", model: "example-model", title: "Fix file uploads", link: "https://invalid.test" };
 function fixture() {
   const machine = new Machine();
   const data = { rows: [row], offline: false, broken: "" };
@@ -36,7 +36,7 @@ function fixture() {
   return { t3, machine, data, sent, publish };
 }
 
-test("initial baseline, private coordinator exclusion, project edits, completion and restart", async t => {
+test("one overview excludes private work and survives completion, retry and restart", async t => {
   const { t3, data, sent, publish } = fixture();
   const dir = mkdtempSync(join(tmpdir(), "router-"));
   t.after(() => rmSync(dir, { force: true, recursive: true }));
@@ -45,26 +45,28 @@ test("initial baseline, private coordinator exclusion, project edits, completion
   data.rows.push({ ...row, threadId: "old", status: "completed" }, { ...row, threadId: "dm", projectId: "private" });
   const tick = async () => { await router.sync(host, t3, undefined, "private"); await router.flush(); };
   await tick();
-  assert.deepEqual(sent.map(s => s.channel), ["example", "active-tasks", "machine-status"]);
+  assert.deepEqual(sent.map(s => s.channel), ["active-tasks"]);
   assert.doesNotMatch(JSON.stringify(sent), /private|everyone|invalid.test|\/dm/);
-  assert.equal(sent[0]?.notice.url, "https://app.t3.codes/threads/remote/thread-1");
+  assert.ok(sent[0]?.notice.description.includes("https://app.t3.codes/threads/remote/thread-1"));
+  assert.match(sent[0]!.notice.description, /Fix file uploads.*\nexample · desktop · example-model/);
   router.close();
   assert.throws(() => new Router(path, publish, "another destination"));
   router = new Router(path, publish);
   data.rows[1] = { ...data.rows[1]!, updatedAt: new Date(2000).toISOString() };
   await tick();
-  assert.equal(sent.length, 3);
+  assert.equal(sent.length, 1);
   data.rows[0] = { ...row, status: "completed" };
-  data.broken = "completed";
+  data.broken = "active-tasks";
   await assert.rejects(tick(), /Pending/);
-  assert.deepEqual(sent.slice(3).map(s => s.message), ["1", "2"]);
+  assert.equal(sent.length, 1);
   router.close();
   router = new Router(path, publish);
   data.broken = "";
   await tick();
   await tick();
-  assert.equal(sent.length, 6);
-  assert.equal(sent.at(-1)?.channel, "completed");
+  assert.equal(sent.length, 2);
+  assert.equal(sent.at(-1)?.message, "1");
+  assert.equal(sent.at(-1)?.notice.description, "No active tasks.");
   router.close();
 });
 
@@ -79,7 +81,7 @@ test("linked questions reach only the owner DM and a reply targets the same host
   await router.flush();
   assert.match(inbox.messages.get("1")!.content, /Which format/);
   assert.doesNotMatch(JSON.stringify(sent), /Which format|CSV|JSON/);
-  assert.equal(sent[2]?.channel, "needs-attention");
+  assert.equal(sent[1]?.channel, "needs-attention");
   assert.equal(await bridge.reply(reply("1", "2")), "accepted");
   assert.deepEqual(machine.answers, [{ format: "JSON" }]);
   machine.ask({ ...ticket, requestId: "next" });
@@ -89,7 +91,7 @@ test("linked questions reach only the owner DM and a reply targets the same host
   await router.sync(host, t3, bridge);
   await router.flush();
   assert.match(inbox.messages.get("2")!.content, /Closed/);
-  assert.match(sent.find(s => s.message === "3")!.notice.title, /Closed/);
+  assert.match(sent.find(s => s.message === "2")!.notice.description, /All clear/);
   assert.equal(await bridge.reply(reply("2", "1")), "ignored");
   await bridge.close();
   router.close();
@@ -126,7 +128,7 @@ test("second approval in one run gets a fresh DM, repeated scans and restarts do
   }
 });
 
-test("renaming a historical run beyond page one stays quiet, a new run posts", async () => {
+test("renaming a historical run beyond page one stays quiet, new routine runs stay quiet", async () => {
   const { sent, publish } = fixture();
   const router = new Router(":memory:", publish);
   const history = Array.from({ length: 26 }, (_, n) => ({
@@ -141,10 +143,10 @@ test("renaming a historical run beyond page one stays quiet, a new run posts", a
   await tick();
   history.unshift({ ...history.pop()!, title: "Renamed", updatedAt: new Date(2000).toISOString() });
   await tick();
-  assert.deepEqual(sent.map(s => s.channel), ["machine-status"]);
+  assert.deepEqual(sent.map(s => s.channel), []);
   history[0] = { ...history[0]!, latestRunId: "two", updatedAt: new Date(3000).toISOString() };
   await tick();
-  assert.deepEqual(sent.map(s => s.channel), ["machine-status", "example", "completed"]);
+  assert.deepEqual(sent.map(s => s.channel), []);
   router.close();
 });
 
@@ -183,15 +185,22 @@ test("debounce outages, report recovery and route failed runs between scans", as
   for (let i = 0; i < 4; i++) {
     await assert.rejects(router.sync(host, t3));
     await router.flush();
-    assert.equal(sent.length, i < 2 ? 1 : 2);
+    assert.equal(sent.length, i < 2 ? 0 : 1);
   }
   data.offline = false;
   data.rows = [{ ...row, projectId: "unknown", status: "failed" }];
   await router.sync(host, t3);
   await router.flush();
-  assert.deepEqual(sent.map(s => s.channel), ["machine-status","machine-status","machine-status",
-    "miscellaneous","failures"]);
-  assert.equal(sent[2]?.message, "1");
+  assert.deepEqual(sent.map(s => s.channel), ["needs-attention","needs-attention"]);
+  assert.equal(sent[1]?.message, "1");
+  assert.equal(sent[1]?.notice.description, "All clear.");
+  data.rows = [row];
+  await router.sync(host, t3);
+  data.rows = [{ ...row, status: "failed" }];
+  await router.sync(host, t3);
+  await router.sync(host, t3);
+  await router.flush();
+  assert.match(sent.at(-1)!.notice.description, /Failed/);
   router.close();
 });
 
@@ -211,7 +220,8 @@ test("snapshots reject partial results and collect every active page", async () 
   broken = false;
   await router.sync(host, t3);
   await router.flush();
-  assert.equal(sent.filter(s => s.channel === "active-tasks").length, 2);
+  assert.equal(sent.filter(s => s.channel === "active-tasks").length, 1);
+  assert.match(sent[0]!.notice.description, /remote\/other/);
   router.close();
   assert.throws(() => machines([host, host], "desktop"));
   assert.throws(() => machines([host], "other"));

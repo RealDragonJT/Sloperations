@@ -49,8 +49,7 @@ test("direct links and paginated projects discover status routes without importi
   const router = new Router(":memory:", async (_, n) => { sent.push(n); return "a"; });
   await router.sync(m.host, m.api);
   await router.flush();
-  assert.match(sent[0]!.title, /example/);
-  assert.match(sent[0]!.description, /Delegated · Code review/);
+  assert.deepEqual(sent, []);
   assert.doesNotMatch(JSON.stringify(sent), /private|everyone|secret|credentials/);
   router.close();
   interrupted = false;
@@ -85,29 +84,29 @@ test("a failed link lookup or retirement leaves polling intact until a successfu
   assert.equal(fleet.members.size, 1);
 });
 
-test("a route change edits the previous project message and only completes the current one", async () => {
+test("route changes update only the two overviews and completion clears them", async () => {
   const cards = new Map<string, Notice>();
   const router = new Router(":memory:", async (channel, n, id) => {
     if (cards.has(channel)) assert.equal(id, channel);
     cards.set(channel, n);
     return channel;
   });
-  let row = { ...task, waitingForInput: true };
+  let row = { ...task, parentThreadId: undefined, createdBy: "user", creationSource: "mobile",
+    title: "Fix backups", waitingForInput: true };
   const api = new T3(async () => ({ threads: [row], nextCursor: null }));
   const mapped = { ...host, discovered: { p: "example" } };
   await router.sync(host, api);
   await router.flush();
-  assert.match(cards.get("miscellaneous")!.title, /Needs attention/);
+  assert.match(cards.get("needs-attention")!.description, /miscellaneous/);
   await router.sync(mapped, api);
   await router.flush();
-  assert.match(cards.get("miscellaneous")!.title, /Moved/);
-  assert.doesNotMatch(cards.get("miscellaneous")!.description, /Check your DMs/);
-  assert.match(cards.get("example")!.title, /Needs attention/);
-  row = { ...task, status: "completed" };
+  assert.match(cards.get("needs-attention")!.description, /example/);
+  row = { ...row, status: "completed", waitingForInput: false };
   await router.sync(mapped, api);
   await router.flush();
-  assert.match(cards.get("example")!.title, /Completed/);
-  assert.match(cards.get("miscellaneous")!.title, /Moved/);
+  assert.match(cards.get("active-tasks")!.description, /No active/);
+  assert.match(cards.get("needs-attention")!.description, /All clear/);
+  assert.equal(cards.size, 2);
   router.close();
 });
 
@@ -120,7 +119,7 @@ test("undelivered fallback cards are discarded on a move or removal", async () =
   await router.sync({ alias: "old", environmentId: "old" }, api);
   router.inventory([host]);
   await router.flush();
-  assert.deepEqual(sent.sort(), ["active-tasks", "example", "machine-status", "machine-status"]);
+  assert.deepEqual(sent.sort(), []);
   router.close();
 });
 
@@ -138,7 +137,8 @@ test("an expired link retires persisted waiting cards after restart and can reco
   });
   let router = open();
   const linked = { alias: "host-abcd", environmentId: "second", discovered: { p: "example" } };
-  const api = new T3(async () => ({ threads: [{ ...task, waitingForInput: true }], nextCursor: null }));
+  const api = new T3(async () => ({ threads: [{ ...task, parentThreadId: undefined,
+    title: "Fix uploads", createdBy: "user", creationSource: "web", waitingForInput: true }], nextCursor: null }));
   router.inventory([host, linked]);
   await router.sync(linked, api);
   await router.flush();
@@ -148,15 +148,12 @@ test("an expired link retires persisted waiting cards after restart and can reco
   router.close();
   router = open();
   await router.flush();
-  for (const channel of ["example", "active-tasks", "needs-attention", "machine-status"]) {
-    assert.match(cards.get(channel)!.title, /Inactive/);
-    assert.equal(cards.get(channel)!.url, undefined);
-  }
-  assert.equal(cards.size, 4);
+  assert.match(cards.get("active-tasks")!.description, /No active/);
+  assert.match(cards.get("needs-attention")!.description, /All clear/);
+  assert.equal(cards.size, 2);
   router.inventory([host, linked]);
   await router.sync(linked, api);
   await router.flush();
-  assert.match(cards.get("machine-status")!.title, /Connected/);
   assert.match(cards.get("needs-attention")!.title, /Needs attention/);
   router.close();
 });
@@ -193,7 +190,7 @@ test("an extended T3 and Discord outage coalesces events and a restart recovers 
   apiDown = false;
   await router.sync(host, api);
   await router.flush();
-  assert.deepEqual(sent, ["machine-status/local · Unreachable", "machine-status/local · Connected"]);
+  assert.deepEqual(sent, ["needs-attention/Needs attention", "needs-attention/Needs attention"]);
   router.close();
 });
 

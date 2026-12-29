@@ -2,8 +2,9 @@ import { Routes, type REST } from "discord.js";
 import { verifyChannel, verifyHook, type Target } from "./provision.js";
 
 export type Manifest = Target & {
-  routes: Record<string, { channelId: string; webhookId?: string }>;
+  routes: Record<string, { channelId: string; webhookId?: string; forum?: boolean }>;
   identities: Record<string, string>;
+  avatars?: Record<string, string>;
 };
 export type Notice = {
   identity: string;
@@ -49,7 +50,7 @@ export function publisher(rest: Pick<REST, "get" | "post" | "patch">,
     const receipt = await (message
       ? rest.patch(Routes.webhookMessage(hook.id, hook.token, message), { auth: false, body })
       : rest.post(Routes.webhook(hook.id, hook.token), {
-        auth: false, query: new URLSearchParams({ wait: "true" }), body: { ...body, username },
+        auth: false, query: new URLSearchParams({ wait: "true" }), body: { ...body, username, flags: 4096 },
       })) as { id: string; channel_id: string; webhook_id: string };
     if (!/^\d{15,22}$/.test(receipt.id) || receipt.channel_id !== channel.id ||
         receipt.webhook_id !== hook.id || (message && receipt.id !== message)) {

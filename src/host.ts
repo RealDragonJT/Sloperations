@@ -50,7 +50,8 @@ function steering(name: unknown, args: Record<string, unknown>, thread: string |
 // A local T3 host can issue scoped, temporary MCP sessions via its own CLI.
 export function localMcp(port: number, run: Cli = cli, request = fetch, answerToken?: string,
                          activityThread?: () => string | undefined,
-                         steerThread?: () => string | undefined): Call {
+                         steerThread?: () => string | undefined,
+                         forum?: { thread: string; environment?: string; token: string }): Call {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid T3 port");
   let token = "";
   let renewAt = 0;
@@ -58,13 +59,24 @@ export function localMcp(port: number, run: Cli = cli, request = fetch, answerTo
     const name = "name" in params ? params.name : null;
     const args = ("arguments" in params && params.arguments || {}) as Record<string, unknown>;
     const dm = method === "tools/call" && !!answerToken && steering(name, args, steerThread?.());
-    if (!dm && (method === "events/poll"
+    // Separate, explicitly configured credentials. Never extend the DM steering grant.
+    if (forum) {
+      const upload = name === "t3_attachment_prepare_upload" && !forum.environment;
+      const read = name === "t3_thread_read" && args.view === "messages";
+      const send = name === "t3_thread_send" && args.mode === "queue";
+      const files = name === "t3_thread_send_attachments" && !forum.environment;
+      if (!forum.token || method !== "tools/call" || args.environmentId !== forum.environment ||
+          (!upload && (args.threadId !== forum.thread || !(read || send || files)))) {
+        throw new Error("Invalid forum operation");
+      }
+    }
+    if (!forum && !dm && (method === "events/poll"
         ? name !== "thread.needs_input" && name !== "thread.input_resolved"
         : method !== "tools/call" || typeof name !== "string" || !["t3_pending_request", "t3_thread_list",
           "t3_project_list", "t3_environment_links", "t3_thread_read"].includes(name))) {
       throw new Error("Unsupported MCP operation");
     }
-    if (name === "t3_thread_read") {
+    if (!forum && name === "t3_thread_read") {
       if (typeof args.threadId !== "string") throw new Error("Missing thread");
       const chat = args.view === "messages" && [activityThread?.(), steerThread?.()].includes(args.threadId);
       const allowed = chat ? activityPage : metadataOnly;
@@ -75,8 +87,8 @@ export function localMcp(port: number, run: Cli = cli, request = fetch, answerTo
         throw new Error("Expected a metadata-only read");
       }
     }
-    const writing = dm && name !== "t3_thread_wait" || name === "t3_pending_request" && args.action === "respond";
-    const dedicated = writing && answerToken;
+    const writing = !!forum && name !== "t3_thread_read" || dm && name !== "t3_thread_wait" || name === "t3_pending_request" && args.action === "respond";
+    const dedicated = forum?.token ?? (writing && answerToken);
     if (!dedicated && (!token || Date.now() >= renewAt)) {
       token = await run(["auth", "session", "issue", "--subject", "mcp-client",
         "--scope", "orchestration:read", "--scope", "orchestration:operate",

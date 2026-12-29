@@ -2,11 +2,13 @@ import { Routes, type REST } from "discord.js";
 import { destination, type Manifest } from "./publish.js";
 import type { Target } from "./provision.js";
 import type { Ticket } from "./ledger.js";
+import type { Forums } from "./forums.js";
+import { safe } from "./routing.js";
 import type { Machine } from "./routing.js";
 import type { Question, T3 } from "./t3.js";
 
 type API = Pick<REST, "get" | "post" | "patch">;
-type Address = { name: string; channel: string; guild: string; hash: string };
+type Address = { name: string; channel: string; guild: string; hash: string; thread?: string };
 export type Action = { message: string; channel: string; nonce: string; action: string; text?: string };
 
 export function controls(t: Ticket, q: Question, url: string, coordinator: string) {
@@ -27,27 +29,30 @@ export function controls(t: Ticket, q: Question, url: string, coordinator: strin
   }
   const actions: object[] = [];
   if (q.allowCustomAnswer) actions.push(button("Custom answer", "custom"));
-  actions.push(button("Discuss with " + coordinator, "discuss"),
-    { type: 2, style: 5, label: "Open in T3", url });
+  if (coordinator) actions.push(button("Discuss with " + coordinator, "discuss"));
+  actions.push({ type: 2, style: 5, label: "Open in T3", url });
   components.push(row(actions));
   const details = q.options.filter(o => o.description && o.description !== o.label)
     .map(o => o.label + " — " + o.description);
   const content = ["**" + t.machine + " · T3 question**", q.question, ...details].join("\n");
-  if (content.length > 2000 || url.length > 512) return null;
+  if (safe(content) !== content || content.length > 2000 || url.length > 512) return null;
   return { content, allowed_mentions: { parse: [] }, flags: 4, components };
 }
 
 export class Panels {
   constructor(private rest: API, private target: Target, private manifest: Manifest,
-              private machine: Machine, private t3: T3, private exclude?: string) {
+              private machine: Machine, private t3: T3, private exclude?: string, private forums?: Forums) {
     if (!Array.isArray(machine.questionChannels) || machine.questionChannels.some(name =>
         typeof name !== "string" || !manifest.routes[name]?.webhookId ||
-        ![...Object.values(machine.projects ?? {}), ...Object.values(machine.threads ?? {})].includes(name))) {
+        !manifest.routes[name]?.forum && ![...Object.values(machine.projects ?? {}), ...Object.values(machine.threads ?? {})].includes(name))) {
       throw new Error("Unknown question destination");
     }
   }
 
+  inForums() { return !!this.forums; }
+
   private async resolve(thread: string) {
+    if (this.forums) return this.forums.address(thread)?.name;
     const { threads, projects } = this.machine;
     if (threads && Object.hasOwn(threads, thread)) return threads[thread];
     let cursor: number | undefined;
@@ -64,6 +69,11 @@ export class Panels {
     if (address.guild !== this.target.guildId || !this.machine.questionChannels?.includes(address.name)) {
       throw new Error("Question route disabled");
     }
+    if (address.thread) {
+      if (!this.forums) throw new Error("Forum unavailable");
+      await this.forums.verify(address.thread, address.name, address.channel);
+      return address.channel;
+    }
     const route = await destination(this.rest, this.target, this.manifest, address.name);
     if (route.id !== address.channel) throw new Error("Question channel changed");
     return route.id;
@@ -78,11 +88,11 @@ export class Panels {
   async prepare(t: Ticket, q: Question, hash: string) {
     const name = await this.resolve(t.threadId);
     if (!name || !this.machine.questionChannels?.includes(name)) return;
-    const channel = this.manifest.routes[name]!.channelId;
-    const address = { name, channel, guild: this.target.guildId, hash };
+    const channel = this.forums?.address(t.threadId)?.post ?? this.manifest.routes[name]!.channelId;
+    const address = { name, channel, guild: this.target.guildId, hash, thread: this.forums && t.threadId };
     const url = "https://app.t3.codes/threads/" + encodeURIComponent(this.machine.environmentId) +
       "/" + encodeURIComponent(t.threadId);
-    const payload = controls(t, q, url, (this.manifest.identities.coordinator || "coordinator").slice(0, 60));
+    const payload = controls(t, q, url, this.forums ? "" : (this.manifest.identities.coordinator || "coordinator").slice(0, 60));
     if (!payload) return;
     return { panel: JSON.stringify(address), payload };
   }
@@ -99,6 +109,7 @@ export class Panels {
 
   async authorize(t: Ticket, action: Action) {
     const address: Address = JSON.parse(t.panel!);
+    if (address.thread && (action.action === "discuss" || address.thread !== t.threadId)) return false;
     if (action.channel !== address.channel || action.nonce !== t.nonce || address.hash !== t.fingerprint ||
         await this.resolve(t.threadId) !== address.name) return false;
     await this.check(address);
