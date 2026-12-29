@@ -97,7 +97,7 @@ export class Coordinator {
       const context = warning ? "Skipped files. Never infer missing contents or act on incomplete instructions.\n" +
         warning + "\n" : "";
       return prefix + timing + note + context + prompt + event.content;
-    }, send, reply ? {} : undefined);
+    }, send, reply || spoken ? {} : undefined);
   }
 
   discuss(id: string, question: Question, send: Send) {
@@ -125,8 +125,8 @@ export class Coordinator {
     }
   }
 
-  // A decision or a Discord reply is about one specific message, and must only ever
-  // start a new turn. The CLI fallback could hand it to a T3 question that just
+  // A decision or a Discord reply is about one specific message, and a voice note takes
+  // time to fetch. None may answer a question that opened meanwhile. The CLI fallback could hand it to a T3 question that just
   // opened, so strict turns never use it.
   private turn(id: string, input: string | ((timing: string) => Promise<string | undefined>), send: Send,
                strict?: { alone?: boolean; live?: () => boolean; accepted?: () => void }) {
@@ -145,7 +145,7 @@ export class Coordinator {
       if (row && row.thread === null) throw new Error("Unconfirmed coordinator launch");
       const thread = row?.thread;
       let busy = false;
-      if (thread) {
+      const asking = async () => {
         let pending: unknown;
         if (turns) {
           const state = await turns.check(String(thread));
@@ -155,11 +155,11 @@ export class Coordinator {
           const state = JSON.parse(await this.run(["thread", "show", String(thread), "--messages", "0", "--json"]));
           pending = state?.thread?.threadId === thread ? state.thread.pendingRequestCount : undefined;
         }
-        if (pending !== 0) {
-          await send("Check my pending request in T3 before sending a new instruction.");
-          return;
-        }
-      }
+        if (pending === 0) return false;
+        await send("Check my pending request in T3 before sending a new instruction.");
+        return true;
+      };
+      if (thread && await asking()) return;
       this.db.prepare("INSERT INTO received VALUES (?)").run(id);
       const prompt = typeof input === "string" ? input : await input(turns && thread ? this.timing(id, turns, busy) : "");
       if (!prompt) return;
@@ -175,6 +175,8 @@ export class Coordinator {
           this.config.report?.("T3 refused steering. Queueing owner DMs.");
         }
       }
+      // Files take time to arrive, and the CLI would answer a question that opened meanwhile.
+      if (thread && typeof input !== "string" && await asking()) return;
       if (!row) this.db.prepare("INSERT INTO conversation VALUES (?, ?, ?, NULL)").run(...key);
       const args = thread
         ? ["thread", "send", String(thread), "-"]

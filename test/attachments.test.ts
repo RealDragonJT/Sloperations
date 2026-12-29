@@ -434,9 +434,12 @@ test("files on replies and forwards arrive with context, without widening text o
 test("only a voice note the owner records in the DM counts like typed words", async t => {
   const { files, path } = setup(t);
   const inputs: string[] = [], replies: string[] = [];
-  let pending = 0, fail = false;
+  let pending = 0, fail = false, opens = false;
   const coordinator = new Coordinator(path, { ...profile, compact: true, eventsReady: () => true, provider: "p", model: "m",
-    attachments: { receive: (items, bound) => files.receive(items, bound, async () => new Response("data", { status: fail ? 500 : 200 })) } },
+    attachments: { receive: (items, bound) => files.receive(items, bound, async () => {
+      if (opens) pending = 1;
+      return new Response("data", { status: fail ? 500 : 200 });
+    }) } },
     async (args, input) => {
       if (args[1] === "show") return JSON.stringify({ thread: { threadId: "chat", pendingRequestCount: pending } });
       inputs.push(input!);
@@ -493,6 +496,12 @@ test("only a voice note the owner records in the DM counts like typed words", as
     pending = 1;
     assert.equal(await receive(note), undefined);
     assert.match(replies.at(-1)!, /Check my pending request in T3/);
+    // The same goes for a question that opens while the note downloads.
+    pending = 0;
+    opens = true;
+    assert.equal(await receive(note), undefined);
+    assert.match(replies.at(-1)!, /Check my pending request in T3/);
+    opens = false;
     pending = 0;
     fail = true;
     assert.equal(await receive(note), undefined);
