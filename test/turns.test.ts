@@ -459,6 +459,32 @@ test("a DM sent during other work queues with its time, and a refused grant uses
   await fallback.close();
 });
 
+test("a voice note steers with its own mark and never falls back to the CLI", async () => {
+  const attachments = { receive: async () => ({ prompt: "FILES\n", issues: [] }) };
+  const note = { flags: 8192, attachments: [{ id: "1", content_type: "audio/ogg" }] };
+  const { host, sent, coordinator, receive } = await conversation({ attachments, compact: true });
+  const all = [receive(event("a", "Look")), receive(event("b", "", note))];
+  await until(() => host.steers.length === 1);
+  assert.match(host.prompts.get("m:a")!, /^\[Owner DM · auto-reply\]\n/);
+  assert.match(host.prompts.get("m:b")!, /^\[Owner DM · voice note · auto-reply\]\n[^]*FILES\n$/);
+  host.read();
+  host.finish("done");
+  await Promise.all(all);
+  assert.deepEqual(sent, ["done"]);
+  await coordinator.close();
+
+  const calls: string[] = [];
+  const denied = new Turns({ progress: () => host.progress(), queueDM: async () => { throw new ResponseDenied(); } } as unknown as TurnApi, host.reply);
+  const strict = new Coordinator(":memory:", { ...config, attachments, turns: denied }, async args => {
+    calls.push(args[1]!);
+    return JSON.stringify({ threadId: "chat", status: "completed", reply: "ok" });
+  });
+  await strict.receive(event("1", "hi"), async () => {});
+  await assert.rejects(strict.receive(event("2", "", note), async () => {}));
+  assert.deepEqual(calls, ["start"]);
+  await strict.close();
+});
+
 test("the dedicated grant is pinned to steering one conversation", async () => {
   const seen: [string, string][] = [];
   const transport = (grant?: string, thread?: () => string | undefined) => localMcp(1234, async () => "session", async (_, init) => {
