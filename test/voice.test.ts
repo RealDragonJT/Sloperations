@@ -79,6 +79,21 @@ test("a failed request is never repeated and doesn't stop later replies", async 
   assert.equal(s.voices.length, 1);
 });
 
+test("replies that overlap are spoken one at a time and in order", async () => {
+  let active = 0, most = 0;
+  const waits = [20, 0];
+  const s = setup({ speak: async () => {
+    most = Math.max(most, ++active);
+    await new Promise(done => setTimeout(done, waits.shift()));
+    active--;
+    return Buffer.from("mp3");
+  } });
+  const second = "223456789012345679";
+  await Promise.all([s.speaker.reply("[voice]First", dm), s.speaker.reply("[voice]Second", second)]);
+  assert.equal(most, 1);
+  assert.deepEqual(s.voices, [dm, second]);
+});
+
 test("long replies and likely secrets stay text", async () => {
   for (const text of ["a".repeat(2001), "password: synthetic-fixture-value", "Authorization: Bearer fixture"]) {
     const s = setup();

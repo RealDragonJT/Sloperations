@@ -85,6 +85,8 @@ type Parts = {
 
 // Delivers a final reply once, as speech or as text.
 export class Speaker {
+  private turn = Promise.resolve();
+
   constructor(private parts: Parts) {}
 
   get enabled() { return !!this.parts.provider; }
@@ -96,9 +98,12 @@ export class Speaker {
     if (!plain) throw new Error("No coordinator reply");
     // Question discussions have no Discord message ID and stay text.
     if (!this.enabled || !/^\d+$/.test(id)) return this.parts.text(plain);
+    // One at a time, even when two DM paths finish together.
+    const speech = this.turn.then(() => this.speak(spoken));
+    this.turn = speech.then(() => {}, () => {});
     let reason: Reason = "Discord";
     try {
-      const note = await this.speak(spoken);
+      const note = await speech;
       // An unknown outcome rejects here. Sending text as well could repeat the reply.
       if (await this.parts.send(id, note)) return;
     } catch (error) {
