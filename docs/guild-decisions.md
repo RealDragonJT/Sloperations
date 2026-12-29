@@ -1,6 +1,6 @@
 # Server chat decisions
 
-[Server chat](../README.md#optional-server-chat) needs no classifier. By default the coordinator sees every message that isn't directed at it and decides whether to respond. Mentions and replies to it skip the decider. They always reach it from people with [wake access](../README.md#server-access) and never from anyone else.
+[Server chat](../README.md#optional-server-chat) needs no classifier. By default the coordinator sees every message that isn't directed at it and decides whether to respond. Mentions and replies to it skip the decider. They always reach it from anyone with [wake access](../README.md#server-access) and never from anyone else.
 
 An optional decider can save turns by skipping messages that plainly aren't for the coordinator. Set `GUILD_DECIDER` to `jev` or `openai` and `GUILD_DECIDER_KEY_FILE` to a protected file with that provider's key. It asks one question, whether a reply would fit. A probability of 0.2 or less skips the turn, and the message stays as context for the next one. This threshold is a starting guess, not a measured value. Anything else wakes the coordinator, including an error, a refusal or a 3 second timeout. Requests are never retried or sent to the other provider. Bad settings leave the decider off.
 

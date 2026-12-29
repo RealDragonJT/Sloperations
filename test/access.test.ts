@@ -13,6 +13,7 @@ import { GuildChat, guidance, queuePost, recentPosts, type GuildEvent } from "..
 // parser. Only its network calls, the decider and the model turn are replaced.
 const server = "900000000000000001", other = "900000000000000002", lobby = "910000000000000001", thread = "910000000000000002";
 const bot = "920000000000000001", role = "925000000000000001";
+const pal = "920000000000000002"; // Another bot.
 const owner = "930000000000000001", guest = "930000000000000002", admin = "930000000000000003";
 
 function setup(t: TestContext, decider?: "yes" | "no") {
@@ -54,7 +55,7 @@ function setup(t: TestContext, decider?: "yes" | "no") {
   client.on(Events.InteractionCreate, event => {
     if (event.isChatInputCommand()) handled = onCommand(event, { db, chat, owner, bot });
   });
-  const user = (id: string) => ({ id, username: "u", global_name: null, discriminator: "0", avatar: null, bot: id === bot });
+  const user = (id: string) => ({ id, username: "u", global_name: null, discriminator: "0", avatar: null, bot: id === bot || id === pal });
   // Everyone here is a Discord administrator.
   const member = { nick: "Nick", roles: [], joined_at: new Date().toISOString(), deaf: false, mute: false, flags: 0, permissions: "8" };
   // Resolves to what the user saw.
@@ -104,8 +105,10 @@ test("only the owner can grant, per person, server and scope", async t => {
     assert.match(await s.access("list", undefined, undefined, from), /Only the coordinator's owner/);
   }
   assert.equal(allowed(s.db, server, guest, "wake"), false);
-  assert.match(await s.access("grant", bot, "wake"), /Choose a person/);
-  assert.match(await s.access("grant", guest, "wake", owner, false), /Choose a person/);
+  assert.match(await s.access("grant", bot, "wake"), /Choose someone else/);
+  assert.match(await s.access("grant", pal, "media"), /only have wake/);
+  assert.equal(allowed(s.db, server, pal, "media"), false);
+  assert.match(await s.access("grant", guest, "wake", owner, false), /Choose someone in/);
 
   assert.match(await s.access("grant", guest, "wake"), /can now wake/);
   assert.deepEqual([allowed(s.db, server, guest, "wake"), allowed(s.db, server, guest, "media"), allowed(s.db, other, guest, "wake")], [true, false, false]);
@@ -148,7 +151,7 @@ for (const decider of [undefined, "yes", "no"] as const) {
       for (const extra of direct) ids.push(await s.say(guest, "UNGRANTED", { ...extra, channel_id }));
       ids.push(await s.say(guest, "", { ...ping, attachments: file, channel_id }));
       ids.push(await s.say(owner, "UNGRANTED webhook", { ...ping, webhook_id: "1", channel_id }));
-      ids.push(await s.say(owner, "UNGRANTED bot", { ...ping, author: { id: owner, bot: true }, channel_id }));
+      ids.push(await s.say(owner, "UNGRANTED bot", { ...ping, author: { id: pal, bot: true }, channel_id }));
     }
     await sleep(40);
     assert.equal(s.turns.length, 1);
@@ -186,6 +189,38 @@ for (const decider of [undefined, "yes", "no"] as const) {
     assert.equal(s.turns.length, last);
   });
 }
+
+test("another bot wakes the coordinator directly only while the owner allows it", async t => {
+  const s = setup(t, "no");
+  await s.say(owner, "!guild on");
+  const author = { id: pal, bot: true }, direct = [ping, { type: 19, referenced_message: mine, ...ping }, { type: 19, referenced_message: mine }];
+  const all = async (text: string, extra: Partial<GuildEvent> = {}) => { for (const d of direct) await s.say(pal, text, { author, ...d, ...extra }); };
+  await all("denied by default");
+  await sleep(30);
+  assert.deepEqual([s.turns.length, s.decided.length], [0, 0]);
+
+  assert.match(await s.access("grant", pal, "wake"), /can now wake/);
+  for (const [i, d] of direct.entries()) {
+    await s.say(pal, "granted " + i, { author, ...d });
+    await until(() => s.turns.length === i + 1);
+    assert.deepEqual(s.texts(), ["granted " + i]);
+    assert.equal(JSON.parse(s.turns[i]!.slice(guidance.length)).messages[0].from.kind, "bot");
+  }
+  await all("same ID through a webhook", { webhook_id: "1" });
+  await all("another server", { guild_id: other });
+  await s.say(pal, "ordinary", { author });
+  await until(() => s.decided.length === 1);
+  assert.deepEqual(s.decided, [["ordinary"]], "ordinary bot messages still go to the decider");
+
+  s.state.busy = true;
+  await all("waiting");
+  await sleep(20);
+  assert.match(await s.access("revoke", pal, "wake"), /can no longer wake/);
+  await all("after the revoke");
+  s.state.busy = false;
+  await sleep(40);
+  assert.equal(s.turns.length, 3);
+});
 
 test("a revoke drops waiting mentions but not the ordinary messages around them", async t => {
   const s = setup(t);

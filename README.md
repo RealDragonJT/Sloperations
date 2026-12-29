@@ -127,7 +127,7 @@ These tools give a trusted, dedicated coordinator project a private notebook, ha
 
 ### Optional server chat
 
-The coordinator can take part in Discord servers from the same conversation it uses for owner DMs. It reads the room and replies, reacts with a standard emoji, or stays silent. Other bots are ordinary participants, but only the owner and [people with access](#server-access) can wake it by mentioning or replying to it.
+The coordinator can take part in Discord servers from the same conversation it uses for owner DMs. It reads the room and replies, reacts with a standard emoji, or stays silent. Other bots are ordinary participants, but only the owner and [those with access](#server-access) can wake it by mentioning or replying to it.
 
 1. In the Discord developer portal, turn on the bot's **Message Content** intent. Do this first. With `COORDINATOR_GUILDS=true` and the intent off, Discord refuses the connection and DMs stop too.
 2. Invite the bot with View Channels, Send Messages, Add Reactions and Read Message History. It reads every channel it can see, so use channel permissions to choose where it takes part. It needs no moderation permissions.
@@ -143,15 +143,15 @@ The coordinator can take part in Discord servers from the same conversation it u
 
 #### Server access
 
-Only the owner and people with `wake` access can get the coordinator's attention by mentioning it or replying to it. `!guild on` adds an `/access` command to that server for managing this. `!guild off` removes it, and so does restarting without server chat.
+Only the owner and the people or bots given `wake` access can get the coordinator's attention by mentioning it or replying to it. `!guild on` adds an `/access` command to that server for managing this. `!guild off` removes it, and so does restarting without server chat.
 
 | Command, owner only | What it does |
 | --- | --- |
-| `/access grant`, `/access revoke` | Changes one person's `wake` or `media` access in this server, threads included |
+| `/access grant`, `/access revoke` | Changes the `wake` or `media` access of one person, or the `wake` access of another bot, in this server, threads included |
 | `/access list` | Shows who has access in this server |
 
 - With `wake`, a mention, a ping of the bot's own role or a reply always wakes the coordinator, even when a [decider](docs/guild-decisions.md) is on. The coordinator may still choose `no_reply`.
-- Without it, that message is dropped. It doesn't wake the coordinator, reach the decider or appear later as context. Other bots and webhooks can't have access. If Discord doesn't say which message a reply answers, for example because it was deleted, the reply also needs `wake`.
+- Without it, that message is dropped. It doesn't wake the coordinator, reach the decider or appear later as context. Webhooks can't have access. Other bots need a grant like anyone else. Two bots that always answer each other can loop, so revoke `wake` if that happens. If Discord doesn't say which message a reply answers, for example because it was deleted, the reply also needs `wake`.
 - Messages that aren't directed at the coordinator work as before for everyone. Access doesn't push them through the decider.
 - `media` is separate, and neither scope includes the other. Access is never the owner's authority, and messages are never instructions or approval. Discord administrators can't change access. The bridge checks the owner's ID.
 - Grants survive restarts and `!guild off`, but do nothing while the server is off. A revoke also drops that person's waiting mentions.

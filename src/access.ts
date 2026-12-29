@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { GuildChat } from "./guild.js";
 
-// Extra trust the owner gives one user in one server. It never carries the owner's authority.
+// Extra trust the owner gives one person in one server, or another bot for wake only. It never carries the owner's authority.
 export type Scope = "wake" | "media";
 const scopes: Record<Scope, string> = { wake: "wake the coordinator by mentioning it", media: "share media with the coordinator" };
 
@@ -87,7 +87,9 @@ export async function onCommand(event: ChatInputCommandInteraction, { db, chat, 
   const scope = event.options.getString("scope", true) as Scope;
   if (!Object.hasOwn(scopes, scope)) return;
   if (who.id === owner) return say("You always have access.");
-  if (action === "grant" && (who.bot || !event.options.getMember("user"))) return say("Choose a person in this server.");
+  if (who.id === bot) return say("Choose someone else.");
+  if (action === "grant" && !event.options.getMember("user")) return say("Choose someone in this server.");
+  if (action === "grant" && who.bot && scope !== "wake") return say("Bots can only have wake access.");
   const changed = setAccess(db, guild, who.id, scope, action === "grant");
   if (action === "revoke" && scope === "wake") chat.dropRevoked(guild, who.id);
   return say("<@" + who.id + "> " + (action === "grant" ? changed ? "can now " : "can already "

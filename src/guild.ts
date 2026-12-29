@@ -27,7 +27,7 @@ type Line = {
 };
 type Room = {
   guild: string; lines: Line[]; timer?: NodeJS.Timeout;
-  addressed: Set<string>; // Waiting messages to the coordinator from people with wake access.
+  addressed: Set<string>; // Waiting messages to the coordinator from anyone with wake access.
   gated: Set<string>; // Waiting messages that needed wake access to get in.
   ordinary: Map<string, boolean>; // Other waiting messages that can wake it, and whether the decider passed them.
 };
@@ -180,7 +180,7 @@ export class GuildChat {
     const gated = addressed || (event.type === 19 && !event.referenced_message);
     // Without wake access, a message to the coordinator goes no further. It isn't kept as
     // context either, so it can't ride along with another message or sway the decider.
-    if (gated && (event.webhook_id || event.author.bot || !allowed(this.db, guild, event.author.id, "wake"))) return;
+    if (gated && (event.webhook_id || !allowed(this.db, guild, event.author.id, "wake"))) return;
     this.db.prepare("DELETE FROM guild_outbox WHERE sent<?").run(Date.now() - 86400000);
     this.db.prepare("DELETE FROM guild_messages WHERE at<?").run(Date.now() - 86400000);
     if (!this.db.prepare("INSERT OR IGNORE INTO guild_messages VALUES (?,?,?,?)")
