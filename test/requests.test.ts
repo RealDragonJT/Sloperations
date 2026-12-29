@@ -362,6 +362,8 @@ test("a refused grant never sends a decision through the CLI, which could answer
   const about = s.requests.about(files);
   assert.match(about!, /"status":"withdrawn"/);
   await assert.rejects(s.coordinator.receive(files, async () => {}, about));
+  // Even when the bridge no longer knows the card, as after a restart without server chat.
+  await assert.rejects(s.coordinator.receive({ ...files, id: event(owner, "").id }, async () => {}));
   assert.ok(!s.notices.includes("CLI used"));
 });
 
@@ -378,6 +380,10 @@ test("revising back to approved wording asks again instead of reusing the old ap
   assert.notEqual(back.id, once.id);
   await s.press("gr:" + back.id + ":approve");
   closeRequest(s.db, again("Every day").id);
+  // The old approval was handed over later than that revision closed. Cleanup keeps both.
+  s.db.prepare("UPDATE guild_requests SET created=1,decided=1,told=? WHERE message=?").run(Date.now(), once.said.id);
+  s.db.prepare("UPDATE guild_requests SET told=0 WHERE message=? AND status='closed'").run(once.said.id);
+  await s.requests.flush();
   assert.equal(again("Once").status, "pending", "a closed revision also ends the old approval");
 });
 
@@ -451,6 +457,17 @@ test("a failed card update is repaired later", async t => {
   await assert.rejects(s.press("gr:" + id + ":approve", { update: async () => { throw new Error("Unknown interaction"); } }));
   await until(() => s.patches.length === 1 && s.turns.length === 1);
   assert.match(s.patches[0]!.body.content, /Approved/);
+});
+
+test("a card whose receipt was lost is still recognised once its button is pressed", async t => {
+  const s = await setup(t);
+  s.discord.fail = 1e9;
+  const { id } = await s.ask();
+  await until(() => s.posts.length === 1);
+  await s.chat.receive(event(owner, "!guild off"));
+  assert.match((await s.press("gr:" + id + ":approve"))!.content, /Withdrawn/);
+  assert.match(s.requests.about({ ...event(owner, "why?"), type: 19,
+    message_reference: { message_id: "969999999999999999", channel_id: dm } })!, /"status":"withdrawn"/);
 });
 
 test("the longest card fits in a Discord message", async t => {

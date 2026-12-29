@@ -169,6 +169,8 @@ export class Requests {
     // The first press wins. A card never changes what it asks, so any copy of it is equally valid.
     this.db.prepare(`UPDATE guild_requests SET status=?,decided=?,card=? WHERE id=? AND status='pending'`)
       .run(parsed[2] === "approve" ? "approved" : "denied", Date.now(), event.message.id, id);
+    // Its receipt may have been lost before the request closed.
+    this.db.prepare("UPDATE guild_requests SET card=? WHERE id=? AND card IS NULL").run(event.message.id, id);
     const row = this.get(id);
     // A late or repeated press shows what the request became instead of changing it.
     await event.update((row ? card(row) : { content: "This request is no longer active.", components: [] }) as never);
@@ -201,8 +203,9 @@ export class Requests {
 
   private async work() {
     expire(this.db);
-    this.db.prepare(`DELETE FROM guild_requests WHERE MAX(created,COALESCE(decided,0),told)<?
-      AND (told<>0 OR status NOT IN ('pending','approved','denied'))`).run(Date.now() - 10 * day);
+    // Keep one message's requests together, so its latest one stays the latest.
+    this.db.prepare(`DELETE FROM guild_requests WHERE message NOT IN (SELECT message FROM guild_requests
+      WHERE MAX(created,COALESCE(decided,0),told)>=? OR status='pending' OR (status IN ('approved','denied') AND told=0))`).run(Date.now() - 10 * day);
     for (const row of this.db.prepare(`SELECT * FROM guild_requests
       WHERE status IN ('approved','denied') AND told=0 ORDER BY decided`).all() as Row[]) this.tell(row);
     if (Date.now() < this.retryAt) return;

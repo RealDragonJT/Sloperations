@@ -93,7 +93,7 @@ export class Coordinator {
       const context = warning ? "Skipped files. Never infer missing contents or act on incomplete instructions.\n" +
         warning + "\n" : "";
       return prefix + timing + note + context + prompt + event.content;
-    }, send, about ? {} : undefined);
+    }, send, reply ? {} : undefined);
   }
 
   discuss(id: string, question: Question, send: Send) {
@@ -121,8 +121,9 @@ export class Coordinator {
     }
   }
 
-  // Words about a server request must only ever start a new turn. The CLI fallback
-  // could hand them to a T3 question that just opened, so strict turns never use it.
+  // A decision or a Discord reply is about one specific message, and must only ever
+  // start a new turn. The CLI fallback could hand it to a T3 question that just
+  // opened, so strict turns never use it.
   private turn(id: string, input: string | ((timing: string) => Promise<string | undefined>), send: Send,
                strict?: { alone?: boolean; live?: () => boolean; accepted?: () => void }) {
     if (!this.config.eventsReady()) {
