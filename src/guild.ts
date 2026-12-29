@@ -272,7 +272,6 @@ export class GuildChat {
   // Call after setAccess() takes media away. Drops that person's waiting files and stops downloads and
   // uploads in progress. Their messages stay, and queued words are still posted.
   dropFiles(guild: string, user: string) {
-    for (const { id } of this.db.prepare("SELECT id FROM guild_uploads WHERE count=0").all()) this.options.attachments?.discard(job(id));
     // discord.js can also hold an upload back for a rate limit. Stop that one too.
     if (this.sending?.guild === guild && this.sending.user === user) this.sending.abort.abort();
     for (const [channel, room] of this.rooms) {
@@ -280,13 +279,22 @@ export class GuildChat {
       for (const line of room.lines) if (line.from.id === user) this.withdraw(room, line);
       this.schedule(channel, room, this.pace); // Others may have been waiting for these files.
     }
+    this.cleanup(() => {
+      for (const { id } of this.db.prepare("SELECT id FROM guild_uploads WHERE count=0").all()) this.options.attachments?.discard(job(id));
+    });
   }
 
   // Ends access to files that came with a waiting message, and stops a download in progress.
   private withdraw(room: Room, line: Line) {
+    const tokens = (line.attachments ?? []).map(file => file.token);
     room.loading.delete(line.id);
-    this.options.attachments?.expire((line.attachments ?? []).map(file => file.token));
     delete line.attachments;
+    this.cleanup(() => this.options.attachments?.expire(tokens));
+  }
+
+  // Stored copies expire within a day anyway. A storage error must not cut a withdrawal short.
+  private cleanup(work: () => void) {
+    try { work(); } catch { this.options.report("Server file cleanup failed"); }
   }
 
   // Only for messages that may wake the coordinator. Their author also needs media access. Fetches

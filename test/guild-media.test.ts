@@ -607,7 +607,10 @@ for (const failures of [0, 2]) test("a revoke stops an upload held for a rate li
   assert.equal(queuePost(s.db, e.id, "reply", "Here", { files: { ...draft, turn: turnKey(s.db) } }).status, "queued");
   await until(() => kinds.length === failures + 1);
   setAccess(s.db, server, artist.id, "media", false);
+  const discard = s.files.discard;
+  s.files.discard = () => { throw new Error("disk"); }; // Failed cleanup can't let the files through.
   chat.dropFiles(server, artist.id);
+  s.files.discard = discard;
   await until(() => kinds.length === failures + 2);
   await sleep(50);
   await chat.close();
@@ -661,6 +664,28 @@ test("restoring media access brings no pending file back", async t => {
   await until(() => s.posts.length === 1);
   assert.equal(s.posts[0]!.files, undefined);
   assert.match(s.posts[0]!.body.content, /^Here/);
+});
+
+test("a storage error during a revoke still withdraws everything that waits", async t => {
+  for (const scope of ["media", "wake"] as const) {
+    const s = await setup(t);
+    trust(s.db);
+    s.turn.busy = true;
+    for (let i = 0; i < 2; i++) await s.chat.receive(ask(artist, { attachments: [file(lobby)] }));
+    await until(() => s.db.prepare("SELECT COUNT(*) AS n FROM media.files").get()!.n === 2);
+    await sleep(30);
+    s.files.expire = () => { throw new Error("disk"); };
+    setAccess(s.db, server, artist.id, scope, false);
+    if (scope === "media") s.chat.dropFiles(server, artist.id);
+    else s.chat.dropRevoked(server, artist.id);
+    trust(s.db);
+    await s.chat.receive(ask(owner));
+    s.turn.busy = false;
+    await until(() => s.prompts.length === 1);
+    assert.equal(s.lines().length, scope === "media" ? 3 : 1);
+    assert.ok(s.lines().every((l: object) => !("attachments" in l)));
+    assert.ok(s.reports.includes("Server file cleanup failed"));
+  }
 });
 
 test("a new reply never carries the files of a cancelled one", async t => {
