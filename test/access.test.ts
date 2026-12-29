@@ -49,7 +49,7 @@ function setup(t: TestContext, decider?: "yes" | "no") {
 
   const client = new Client({ intents: [GatewayIntentBits.Guilds] });
   const replies: { content: string; flags?: number }[] = [];
-  Object.assign(client.rest, { post: async (_path: string, options: { body: { data: { content: string } } }) => { replies.push(options.body.data); } });
+  Object.assign(client.rest, { post: async (_path: string, options: { body: any }) => { replies.push(options.body.data ?? options.body); return { id: "1", channel_id: thread }; } });
   let handled: Promise<void> = Promise.resolve();
   client.on(Events.InteractionCreate, event => {
     if (event.isChatInputCommand()) handled = onCommand(event, { db, chat, owner, bot });
@@ -58,7 +58,7 @@ function setup(t: TestContext, decider?: "yes" | "no") {
   // Everyone here is a Discord administrator.
   const member = { nick: "Nick", roles: [], joined_at: new Date().toISOString(), deaf: false, mute: false, flags: 0, permissions: "8" };
   // Resolves to what the user saw.
-  const access = async (action: string, who?: string, scope?: string, from = owner, present = true) => {
+  const access = async (action: string, who?: string, scope?: string, from = owner, present = true, messages = 1) => {
     const before = replies.length;
     (client as any).actions.InteractionCreate.handle({ id: "970000000000000001", application_id: bot, type: 2, token: "synthetic", version: 1,
       guild_id: server, channel: { id: thread, type: 11, guild_id: server, name: "x", parent_id: lobby },
@@ -67,9 +67,9 @@ function setup(t: TestContext, decider?: "yes" | "no") {
         { type: 1, name: action, options: who ? [{ type: 6, name: "user", value: who }, { type: 3, name: "scope", value: scope }] : [] }],
         ...(who ? { resolved: { users: { [who]: user(who) }, members: present ? { [who]: member } : {} } } : {}) } });
     await handled;
-    assert.equal(replies.length, before + 1);
-    assert.equal(replies[before]!.flags, 64, "only they can see it");
-    return replies[before]!.content;
+    const shown = replies.slice(before);
+    assert.deepEqual(shown.map(r => r.flags), Array(messages).fill(64), "only they can see it");
+    return shown.map(r => r.content).join("\n");
   };
   t.after(async () => {
     await chat.close();
@@ -195,20 +195,57 @@ test("a revoke drops waiting mentions but not the ordinary messages around them"
   await s.say(admin, "feed", { webhook_id: "1" });
   await s.say(guest, "revoked one", ping);
   await sleep(20);
-  setAccess(s.db, server, guest, "wake", false);
+  await s.access("revoke", guest, "wake");
+  await s.access("grant", guest, "wake"); // Doesn't bring it back.
   s.state.busy = false;
   await sleep(40);
   assert.equal(s.turns.length, 0, "the background feed alone doesn't wake it");
 
-  setAccess(s.db, server, guest, "wake", true);
   s.state.busy = true;
-  await s.say(guest, "revoked two", ping);
-  await s.say(admin, "ordinary");
+  for (let i = 0; i < 12; i++) await s.say(guest, "revoked " + i, ping);
   await sleep(20);
-  setAccess(s.db, server, guest, "wake", false);
+  await s.access("revoke", guest, "wake");
+  await s.say(admin, "ordinary"); // The revoked mentions can't push it out.
   s.state.busy = false;
   await until(() => s.turns.length === 1);
-  assert.deepEqual(s.texts(), ["feed", "ordinary"]);
+  assert.deepEqual(s.texts(), ["ordinary"]);
+});
+
+test("a pushed out ordinary message can't leave a wake behind", async t => {
+  const s = setup(t);
+  await s.say(owner, "!guild on");
+  setAccess(s.db, server, guest, "wake", true);
+  s.state.busy = true;
+  await s.say(admin, "ordinary");
+  await s.say(admin, "feed", { webhook_id: "1" });
+  for (let i = 0; i < 11; i++) await s.say(guest, "revoked " + i, ping);
+  await sleep(20);
+  await s.access("revoke", guest, "wake");
+  s.state.busy = false;
+  await sleep(40);
+  assert.equal(s.turns.length, 0);
+});
+
+test("a reply to an unknown message needs wake access, but isn't forced through", async t => {
+  const s = setup(t, "no");
+  await s.say(owner, "!guild on");
+  const reply = { type: 19, message_reference: { message_id: "960000000000000999" } };
+  await s.say(guest, "maybe to it", reply); // Its receipt may not have arrived yet.
+  await s.say(guest, "deleted", { ...reply, referenced_message: null });
+  await sleep(30);
+  assert.deepEqual([s.decided, s.turns.length], [[], 0]);
+  await s.say(owner, "unclear", reply);
+  await until(() => s.decided.length === 1);
+  await s.say(guest, "to a person", { ...reply, referenced_message: { ...mine, author: { id: admin } } });
+  await until(() => s.decided.length === 2);
+  assert.deepEqual(s.decided.at(-1), ["unclear", "to a person"]);
+});
+
+test("the access list shows everyone", async t => {
+  const s = setup(t);
+  await s.say(owner, "!guild on");
+  for (let i = 100; i < 185; i++) setAccess(s.db, server, "930000000000000" + i, "wake", true);
+  assert.equal((await s.access("list", undefined, undefined, owner, true, 3)).match(/<@/g)!.length, 85);
 });
 
 test("the decider still judges ordinary messages left behind by a revoke", async t => {
@@ -219,7 +256,7 @@ test("the decider still judges ordinary messages left behind by a revoke", async
   await s.say(guest, "revoked", ping);
   await s.say(admin, "ordinary");
   await sleep(20);
-  setAccess(s.db, server, guest, "wake", false);
+  await s.access("revoke", guest, "wake");
   s.state.busy = false;
   await until(() => s.decided.length === 1);
   await sleep(30);

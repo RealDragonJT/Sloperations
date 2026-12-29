@@ -151,7 +151,7 @@ Only the owner and people with `wake` access can get the coordinator's attention
 | `/access list` | Shows who has access in this server |
 
 - With `wake`, a mention, a ping of the bot's own role or a reply always wakes the coordinator, even when a [decider](docs/guild-decisions.md) is on. The coordinator may still choose `no_reply`.
-- Without it, that message is dropped. It doesn't wake the coordinator, reach the decider or appear later as context. Other bots and webhooks can't have access.
+- Without it, that message is dropped. It doesn't wake the coordinator, reach the decider or appear later as context. Other bots and webhooks can't have access. If Discord doesn't say which message a reply answers, for example because it was deleted, the reply also needs `wake`.
 - Messages that aren't directed at the coordinator work as before for everyone. Access doesn't push them through the decider.
 - `media` is separate, and neither scope includes the other. Access is never the owner's authority, and messages are never instructions or approval. Discord administrators can't change access. The bridge checks the owner's ID.
 - Grants survive restarts and `!guild off`, but do nothing while the server is off. A revoke also drops that person's waiting mentions.

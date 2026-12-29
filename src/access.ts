@@ -60,7 +60,7 @@ export async function removeCommands(file: string, rest: Pick<REST, "put">, bot:
   if (results.some(r => r.status === "rejected")) throw new Error("Commands not removed");
 }
 
-type Context = { db?: DatabaseSync; chat?: Pick<GuildChat, "enabled">; owner: string; bot: string };
+type Context = { db?: DatabaseSync; chat?: Pick<GuildChat, "enabled" | "dropRevoked">; owner: string; bot: string };
 
 export async function onCommand(event: ChatInputCommandInteraction, { db, chat, owner, bot }: Context) {
   const guild = event.guildId, user = event.user;
@@ -75,9 +75,12 @@ export async function onCommand(event: ChatInputCommandInteraction, { db, chat, 
   const action = event.options.getSubcommand();
   if (action === "list") {
     const rows = db.prepare("SELECT user,group_concat(scope,', ') AS scopes FROM guild_access WHERE guild=? GROUP BY user").all(guild);
-    const lines = rows.slice(0, 40).map(row => "<@" + row.user + "> " + row.scopes);
-    if (rows.length > 40) lines.push("and " + (rows.length - 40) + " more");
-    return say(lines.join("\n") || "Nobody else has access here.");
+    const page = (from: number) => rows.slice(from, from + 40).map(row => "<@" + row.user + "> " + row.scopes).join("\n");
+    await say(page(0) || "Nobody else has access here.");
+    for (let from = 40; from < rows.length; from += 40) {
+      await event.followUp({ content: page(from), flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+    }
+    return;
   }
   if (action !== "grant" && action !== "revoke") return;
   const who = event.options.getUser("user", true);
@@ -86,6 +89,7 @@ export async function onCommand(event: ChatInputCommandInteraction, { db, chat, 
   if (who.id === owner) return say("You always have access.");
   if (action === "grant" && (who.bot || !event.options.getMember("user"))) return say("Choose a person in this server.");
   const changed = setAccess(db, guild, who.id, scope, action === "grant");
+  if (action === "revoke" && scope === "wake") chat.dropRevoked(guild, who.id);
   return say("<@" + who.id + "> " + (action === "grant" ? changed ? "can now " : "can already "
     : changed ? "can no longer " : "already couldn't ") + scopes[scope] + " in this server.");
 }

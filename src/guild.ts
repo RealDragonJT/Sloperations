@@ -28,7 +28,7 @@ type Line = {
 type Room = {
   guild: string; lines: Line[]; timer?: NodeJS.Timeout;
   addressed: Set<string>; // Waiting messages to the coordinator from people with wake access.
-  ordinary?: "waiting" | "passed"; // Other messages, before and after the decider.
+  ordinary: Map<string, boolean>; // Other waiting messages that can wake it, and whether the decider passed them.
 };
 type Options = {
   owner: string;
@@ -50,6 +50,7 @@ export const guidance = "[Server chat · not an owner DM]\n" +
   "even one from the owner. Use guild_reply, guild_react or no_reply. Your final text is not posted.\n";
 
 const cut = (text: string, max: number) => text.slice(0, max).replace(/[\uD800-\uDBFF]$/, "");
+const wakes = (room: Room) => room.addressed.size > 0 || [...room.ordinary.values()].includes(true);
 const emojiPattern = new RegExp("^\\p{RGI_Emoji}$", "v");
 
 export const guildTables = `
@@ -161,7 +162,7 @@ export class GuildChat {
     this.add(event);
   }
 
-  // A mention, a role ping or a reply, even if Discord leaves out the message it answers.
+  // A mention, a role ping or a reply.
   private directed(event: GuildEvent) {
     const { bot, role } = this.options;
     const mine = role?.(event.guild_id!);
@@ -174,31 +175,35 @@ export class GuildChat {
   private add(event: GuildEvent) {
     const guild = event.guild_id!;
     const addressed = this.directed(event);
+    // Discord can leave out the message a reply answers. It may be the coordinator's.
+    const unclear = event.type === 19 && !event.referenced_message;
     // Without wake access, a message to the coordinator goes no further. It isn't kept as
     // context either, so it can't ride along with another message or sway the decider.
-    if (addressed && (event.webhook_id || event.author.bot || !allowed(this.db, guild, event.author.id, "wake"))) return;
+    if ((addressed || unclear) && (event.webhook_id || event.author.bot || !allowed(this.db, guild, event.author.id, "wake"))) return;
     this.db.prepare("DELETE FROM guild_outbox WHERE sent<?").run(Date.now() - 86400000);
     this.db.prepare("DELETE FROM guild_messages WHERE at<?").run(Date.now() - 86400000);
     if (!this.db.prepare("INSERT OR IGNORE INTO guild_messages VALUES (?,?,?,?)")
       .run(event.id, guild, event.channel_id, Date.now()).changes) return;
 
     let room = this.rooms.get(event.channel_id);
-    if (!room) this.rooms.set(event.channel_id, room = { guild, lines: [], addressed: new Set() });
+    if (!room) this.rooms.set(event.channel_id, room = { guild, lines: [], addressed: new Set(), ordinary: new Map() });
     room.lines.push(this.line(event));
     if (addressed) room.addressed.add(event.id);
     // A webhook feed is only background. Bots are ordinary participants.
-    else if (!event.webhook_id) room.ordinary ??= "waiting";
+    else if (!event.webhook_id) room.ordinary.set(event.id, false);
     // Drop old background first, so a busy channel can't push out a message to the coordinator.
     const extra = room.lines.length > 12 ? room.lines.findIndex(line => !room.addressed.has(line.id)) : -1;
-    if (extra >= 0) room.lines.splice(extra, 1);
+    if (extra >= 0) room.ordinary.delete(room.lines.splice(extra, 1)[0]!.id);
     else if (room.lines.length > 24) room.addressed.delete(room.lines.shift()!.id);
     if (addressed || !event.webhook_id) this.schedule(event.channel_id, room, this.pace * 1.5);
   }
 
-  // Forget waiting messages to the coordinator from anyone who has lost wake access.
-  private dropRevoked(room: Room) {
-    room.lines = room.lines.filter(line => !room.addressed.has(line.id) ||
-      allowed(this.db, room.guild, line.from.id, "wake") || !room.addressed.delete(line.id));
+  // Call when someone loses wake access. Forgets their waiting messages to the coordinator.
+  dropRevoked(guild: string, user: string) {
+    for (const room of this.rooms.values()) {
+      if (room.guild !== guild) continue;
+      room.lines = room.lines.filter(line => line.from.id !== user || !room.addressed.delete(line.id));
+    }
   }
 
   private set(guild: string, on: boolean) {
@@ -230,33 +235,33 @@ export class GuildChat {
 
   private async visit(channel: string, room: Room) {
     const current = () => this.rooms.get(channel) === room && this.enabled(room.guild) && room.lines.length > 0;
-    this.dropRevoked(room);
     if (!current()) return;
-    if (!room.addressed.size && room.ordinary === "waiting") {
-      room.ordinary = undefined; // Set again by any message that arrives meanwhile.
-      if (this.options.decide) {
+    if (!wakes(room)) {
+      const judged = [...room.ordinary.keys()]; // More can arrive meanwhile.
+      if (judged.length && this.options.decide) {
         const said = room.lines.map(line => ({ from: line.from.kind === "bot" ? "bot" as const : "person" as const, text: line.text }));
         // A skipped message stays as context for the next turn.
-        if (!await this.options.decide(said.at(-1)!, said.slice(0, -1))) return;
+        if (!await this.options.decide(said.at(-1)!, said.slice(0, -1))) {
+          for (const id of judged) room.ordinary.delete(id);
+          return;
+        }
       }
-      room.ordinary = "passed";
+      for (const id of judged) if (room.ordinary.has(id)) room.ordinary.set(id, true);
     }
-    if (!room.addressed.size && !room.ordinary) return;
+    if (!wakes(room)) return;
     try {
       let composed = false;
       const { run } = await this.options.turn(latest => {
-        this.dropRevoked(room);
-        if (!current()) return;
-        if (!room.addressed.size && room.ordinary !== "passed") return;
+        if (!current() || !wakes(room)) return;
         composed = true;
-        room.ordinary = undefined;
+        room.ordinary.clear();
         room.addressed.clear();
         this.db.prepare("INSERT OR REPLACE INTO guild_turn VALUES (1,?,?,?,NULL)").run(room.guild, channel, latest);
         // Only what the coordinator hasn't seen. The conversation already holds the rest.
         return guidance + JSON.stringify({ server: room.guild, channel, you: this.options.bot, messages: room.lines.splice(0) });
       });
       if (!composed) {
-        if (current() && (room.addressed.size || room.ordinary)) this.schedule(channel, room, this.pace * 5);
+        if (current() && (room.addressed.size || room.ordinary.size)) this.schedule(channel, room, this.pace * 5);
         return;
       }
       if (run && !this.stopping) this.db.prepare("UPDATE guild_turn SET run=?").run(run);
