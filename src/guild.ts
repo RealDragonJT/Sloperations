@@ -35,6 +35,8 @@ type Options = {
   report: (reason: string) => void;
   // The channel a Discord thread belongs to.
   parent?: (channel: string) => string | undefined;
+  // Called right after a server is turned off.
+  off?: () => void;
   decide?: Decide;
   pace?: number;
 };
@@ -174,6 +176,7 @@ export class GuildChat {
     if (on) return;
     // discord.js can hold a request back for a rate limit. Stop that one too.
     if (this.sending?.guild === guild) this.sending.abort.abort();
+    this.options.off?.();
     for (const [channel, room] of this.rooms) {
       if (room.guild !== guild) continue;
       clearTimeout(room.timer);

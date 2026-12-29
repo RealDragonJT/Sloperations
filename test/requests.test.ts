@@ -72,10 +72,14 @@ async function setup(t: TestContext) {
     patch: async (path: string, { body }: { body: Card }) => { patches.push({ path, body }); return {}; },
   };
   const chat = new GuildChat(db, {} as never, { owner: owner.id, bot, turn: async () => ({}), ended: async () => true,
-    notify: async () => {}, report: text => { reports.push(text); }, parent: id => id === thread ? lobby : undefined, pace: 100000 });
-  const create = (store = db, to = coordinator, via: unknown = rest) => new Requests(store, via as never, { ...profile, hold: () => host.hold, pace: 3,
+    notify: async () => {}, report: text => { reports.push(text); }, parent: id => id === thread ? lobby : undefined, off: () => live.at(-1)?.recheck(), pace: 100000 });
+  const live: Requests[] = [];
+  const create = (store = db, to = coordinator, via: unknown = rest, pace = 3) => {
+    live.push(new Requests(store, via as never, { ...profile, hold: () => host.hold, pace,
     warn: (id, text) => { notices.push(text); enqueue(store, "request#" + id, "task", text); }, report: text => { reports.push(text); },
-    tell: (id, compose, accepted) => to.decided(id, compose, accepted, async text => { replies.push(text); }) });
+    tell: (id, compose, accepted) => to.decided(id, compose, accepted, async text => { replies.push(text); }) }));
+    return live.at(-1)!;
+  };
   const requests = create();
   const closers: (() => Promise<unknown>)[] = [];
   t.after(async () => {
@@ -353,6 +357,11 @@ test("a refused grant never sends a decision through the CLI, which could answer
   const said = { ...event(owner, "yes"), type: 19, guild_id: undefined, channel_id: dm,
     message_reference: { message_id: String(cardOf()), channel_id: dm } };
   await assert.rejects(s.coordinator.receive(said, async () => {}, s.requests.about(said)));
+  await s.chat.receive(event(owner, "!guild off"));
+  const files = { ...said, id: event(owner, "").id, attachments: [{ id: "1" }] as never };
+  const about = s.requests.about(files);
+  assert.match(about!, /"status":"withdrawn"/);
+  await assert.rejects(s.coordinator.receive(files, async () => {}, about));
   assert.ok(!s.notices.includes("CLI used"));
 });
 
@@ -367,6 +376,9 @@ test("revising back to approved wording asks again instead of reusing the old ap
   assert.equal(s.status(daily.id), "replaced");
   assert.equal(back.status, "pending");
   assert.notEqual(back.id, once.id);
+  await s.press("gr:" + back.id + ":approve");
+  closeRequest(s.db, again("Every day").id);
+  assert.equal(again("Once").status, "pending", "a closed revision also ends the old approval");
 });
 
 test("off also stops a card discord.js is holding for a rate limit", async t => {
@@ -377,12 +389,13 @@ test("off also stops a card discord.js is holding for a rate limit", async t => 
     init.signal?.throwIfAborted();
     if (!String(url).endsWith("/messages")) return Response.json({ type: 0 });
     sends++;
-    return new Response(JSON.stringify({ retry_after: 0.3, global: false, message: "slow" }),
-      { status: 429, headers: { "content-type": "application/json", "retry-after": "0.3" } });
+    return new Response(JSON.stringify({ retry_after: 0.1, global: false, message: "slow" }),
+      { status: 429, headers: { "content-type": "application/json", "retry-after": "0.1" } });
   }) as never }).setToken("synthetic");
-  const requests = s.create(s.db, s.coordinator, rest);
+  const requests = s.create(s.db, s.coordinator, rest, 100000);
   s.closers.push(() => requests.close());
   const { id } = await s.ask();
+  void requests.flush();
   await until(() => sends === 1);
   await s.chat.receive(event(owner, "!guild off"));
   await sleep(600);
