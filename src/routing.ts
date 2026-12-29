@@ -147,7 +147,10 @@ export class Router {
         attention.push("**" + host.label + "** · T3 unreachable after three checks");
         continue;
       }
-      for (const row of [...host.active, ...host.blocked ?? []]) {
+      const tasks = [...host.active, ...host.blocked ?? []];
+      // T3 reorders its list on every update, even when no visible field changed.
+      tasks.sort((a, b) => a.since - b.since || a.thread.localeCompare(b.thread));
+      for (const row of tasks) {
         if (!row.slug || !row.title) continue; // Old snapshots contain only redacted categories.
         const url = link(String(alias), row.thread);
         const title = safe(row.title).replace(/[\r\n[\]()<>@*_~`]/g, " ").slice(0, 90);

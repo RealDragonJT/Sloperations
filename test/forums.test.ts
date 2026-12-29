@@ -133,6 +133,21 @@ test("owner only, ordered idempotent retries, attachments and no echo", async ()
   forums.close();
 });
 
+test("a later scan leaves the prior Discord-initiated progress disclosure intact", async () => {
+  const f = fixture(), forums = f.open();
+  await forums.sync([row]);
+  f.incoming.push({ id: "100000000000007", type: 0, channel_id: post, author: { id: owner.userId }, content: "hello" });
+  f.items.push({ ...item(1, "hello", true), createdBy: "agent", creationSource: "mcp" },
+    item(2, "Checking uploads"), item(3, "Done"));
+  f.run.status = "completed";
+  f.run.completedAt = now;
+  await forums.sync([{ ...row, updated: 5 }]);
+  await forums.sync([{ ...row, updated: 6 }]);
+  assert.equal(f.sent.length, 2);
+  assert.match(JSON.stringify(f.sent[0]), /Checking uploads/);
+  forums.close();
+});
+
 test("two open forum questions stay bound to their receipts, never fall through to chat", async () => {
   const f = fixture(), forums = f.open();
   await forums.sync([row]);

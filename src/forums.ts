@@ -22,7 +22,7 @@ const titleOf = (row: Row) => safe(row.title).replace(/[\r\n]/g, " ").slice(0, 1
 export function fromOwner(m: Incoming, post: string, board: Board) {
   const ref = m.message_reference;
   return m.channel_id === post && (!m.guild_id || m.guild_id === board.target.guildId) &&
-    m.author.id === board.target.ownerId && !m.author.bot && !m.webhook_id && !m.message_snapshots &&
+    m.author.id === board.target.ownerId && !m.author.bot && !m.webhook_id && !m.message_snapshots?.length &&
     ((m.type === 0 && !ref) || (m.type === 19 && ref?.message_id && (ref.type ?? 0) === 0 &&
       (!ref.channel_id || ref.channel_id === post) && (!ref.guild_id || ref.guild_id === board.target.guildId))) &&
     (m.content.trim().length > 0 || !!m.attachments?.length);
@@ -168,6 +168,7 @@ export class Forums {
       if (!page.hasMore) break;
       if (!page.items.length) throw new Error("Incomplete page");
     }
+    const seen = new Set(items.map(item => item.runId));
     const eligible = new Set<string>();
     const groups = new Map<string, Item[]>();
     for (const item of items) {
@@ -219,7 +220,9 @@ export class Forums {
       }
     }
     for (const run of runs.values()) {
-      if (!allowed(run.runId) || groups.has(run.runId)) continue;
+      // recentRuns includes older completed runs even when this page contains no
+      // messages for them. Never overwrite their collapsed history on later turns.
+      if (!seen.has(run.runId) || !allowed(run.runId) || groups.has(run.runId)) continue;
       const since = Date.parse(run.startedAt || run.requestedAt);
       const key = "progress:" + run.runId;
       if (run.status === "running") {

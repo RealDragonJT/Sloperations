@@ -70,6 +70,20 @@ test("one overview excludes private work and survives completion, retry and rest
   router.close();
 });
 
+test("activity timestamps and page reordering alone never edit the overview", async () => {
+  const { t3, data, sent, publish } = fixture();
+  const router = new Router(":memory:", publish);
+  data.rows.push({ ...row, threadId: "another", title: "Check file limits" });
+  await router.sync(host, t3);
+  await router.flush();
+  data.rows.reverse();
+  data.rows[0]!.updatedAt = new Date(3000).toISOString();
+  await router.sync(host, t3);
+  await router.flush();
+  assert.equal(sent.length, 1);
+  router.close();
+});
+
 test("linked questions reach only the owner DM and a reply targets the same host", async () => {
   const { t3, machine, data, sent, publish } = fixture();
   const router = new Router(":memory:", publish);
