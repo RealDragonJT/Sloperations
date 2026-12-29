@@ -56,8 +56,8 @@ export class Turns {
 
   // Queue first, so losing any later race leaves the message as its own turn.
   // Rejects with ResponseDenied only when T3 certainly did not take it.
-  async submit(thread: string, id: string, prompt: string, alone: boolean, send: Entry["send"]) {
-    const sent = await this.queue(thread, id, prompt);
+  async submit(thread: string, id: string, prompt: string, alone: boolean, send: Entry["send"], live?: () => boolean) {
+    const sent = await this.queue(thread, id, prompt, live);
     this.queued.add(sent.runId);
     if (this.queued.size > 100) this.queued.delete(this.queued.values().next().value!);
     let entry!: Entry;
@@ -70,9 +70,10 @@ export class Turns {
     return { done };
   }
 
-  private async queue(thread: string, id: string, prompt: string) {
+  private async queue(thread: string, id: string, prompt: string, live = () => true) {
     let unclear = false;
     for (let attempt = 0; ; attempt++) {
+      if (!live()) throw new Error("Withdrawn before T3 confirmed it");
       // The Discord ID makes a repeat return the first receipt.
       try { return await this.api.queueDM(thread, id, prompt); }
       catch (error) {

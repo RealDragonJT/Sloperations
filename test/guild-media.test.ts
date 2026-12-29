@@ -15,6 +15,7 @@ import { Attachments } from "../src/attachments.js";
 import { openStore, policy } from "../src/continuity.js";
 import { GuildChat, guidance, queuePost, turnKey, type GuildEvent } from "../src/guild.js";
 import { MiB, sensitive, type Attachment, type Upload } from "../src/media.js";
+import { Requests } from "../src/requests.js";
 
 // Discord, its CDN and T3 are mocks. The bridge code, databases, files and tool process are real.
 const server = "900000000000000001", lobby = "910000000000000001", thread = "910000000000000002", dm = "950000000000000001";
@@ -301,6 +302,26 @@ test("during a server turn files answer only trusted people in that channel, whi
   assert.equal((await reply(other.id)).status, "queued");
   await until(() => s.posts.length === 3);
   assert.deepEqual(s.posts.map(p => [p.path.split("/")[2], p.files?.length]), [[lobby, 1], [lobby, undefined], [thread, 1]]);
+});
+
+test("an answered request keeps its asker's media access checkable after their message is forgotten", async t => {
+  const s = await setup(t);
+  trust(s.db);
+  const said = ask(artist);
+  await s.chat.receive(said);
+  await until(() => s.prompts.length === 1);
+  const made = await s.call("guild_request", { message: said.id, kind: "media", request: "Post a chart", scope: "One chart" });
+  s.db.prepare("UPDATE guild_requests SET status='approved',told=1 WHERE id=?").run(made.id);
+  s.db.exec("DELETE FROM guild_messages; DELETE FROM guild_askers"); // What cleanup does after a day.
+  s.stage("chart.png", await png());
+  const reply = { message: said.id, files: ["chart.png"], request: made.id };
+  assert.equal((await s.call("guild_reply", reply)).status, "queued");
+  // A revoke is final for older messages, even forgotten ones.
+  s.db.exec("DELETE FROM guild_outbox; UPDATE guild_requests SET followed=0");
+  setAccess(s.db, server, artist.id, "media", false);
+  assert.match((await s.call("guild_reply", reply)).reason, /media access/);
+  trust(s.db);
+  assert.match((await s.call("guild_reply", reply)).reason, /media access/, "a new grant needs a new message");
 });
 
 test("a server that refuses the files still gets the words once, and off drops waiting files", async t => {
@@ -757,4 +778,53 @@ test("a revoked person's slow download doesn't hold up anyone else", async t => 
   go();
   await sleep(40);
   assert.equal(s.cdn.urls.length, 1);
+});
+
+test("a granted bot's mention, the owner's approval and a file reply work as one, in one thread", async t => {
+  const s = await setup(t);
+  const told: string[] = [], cards: { components: { components: { custom_id: string }[] }[] }[] = [];
+  const requests = new Requests(s.db, { get: async () => ({}), patch: async () => ({}),
+    post: async (_: string, { body }: { body: (typeof cards)[number] }) => { cards.push(body); return { id: "960000000000009999" }; } } as never,
+  { userId: owner.id, dmChannelId: dm, bot: self.id, pace: 5, hold: () => false, warn: () => {}, report: () => {},
+    tell: async (_, compose, accepted) => { told.push(compose()!); accepted(); } });
+  t.after(() => requests.close());
+  const helper = { id: "920000000000000002", username: "helper", bot: true };
+  const asking = (message: string) => s.call("guild_request", { message, kind: "media", request: "Post a chart", scope: "One chart" });
+
+  // Without wake access a mention leaves nothing a request could use.
+  const dropped = ask(helper, { channel_id: thread });
+  await s.chat.receive(dropped);
+  assert.equal((await asking(dropped.id)).status, "refused");
+  setAccess(s.db, server, helper.id, "wake", true);
+  const elsewhere = event(guest, "chatter"), said = ask(helper, { channel_id: thread });
+  s.turn.busy = true; // Keep the other channel's chatter from taking the turn first.
+  await s.chat.receive(elsewhere);
+  await s.chat.receive(said);
+  s.db.prepare("INSERT OR REPLACE INTO guild_turn VALUES (1,?,?,0,'r')").run(server, thread);
+
+  // One server turn reaches only its own thread.
+  assert.equal((await asking(elsewhere.id)).status, "refused");
+  assert.equal((await s.call("guild_reply", { message: elsewhere.id, text: "x" })).status, "refused");
+  const made = await asking(said.id);
+  assert.deepEqual([made.status, made.asker.id, made.asker.kind, made.channel], ["pending", helper.id, "bot", thread]);
+  assert.equal((await s.call("guild_reply", { message: said.id, text: "I'll ask" })).status, "queued");
+  await until(() => cards.length === 1);
+  await requests.click({ customId: cards[0]!.components[0]!.components[0]!.custom_id, applicationId: self.id, guildId: null,
+    channelId: dm, user: owner, message: { id: "960000000000009999", author: self }, update: async () => {} } as never);
+  await until(() => told.length === 1);
+  assert.match(told[0]!, /pressed Approve/);
+
+  // Approval grants nothing: in a server turn the bot still has no media access. The refusal keeps the extra reply.
+  s.stage("chart.png", await png());
+  const reply = { message: said.id, text: "Here", files: ["chart.png"], request: made.id };
+  assert.match((await s.call("guild_reply", reply)).reason, /media access/);
+  // In the owner's decision turn, the owner is directing it.
+  s.db.exec("DELETE FROM guild_turn");
+  assert.equal((await s.call("guild_reply", reply)).status, "queued");
+  assert.equal((await s.call("guild_reply", reply)).status, "refused");
+  await until(() => s.posts.length === 2);
+  assert.deepEqual(s.posts.map(p => [p.path, p.body.message_reference.message_id, p.files?.length ?? 0]),
+    [0, 1].map(n => ["/channels/" + thread + "/messages", said.id, n]));
+  assert.notEqual(s.posts[0]!.body.nonce, s.posts[1]!.body.nonce);
+  assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM guild_access WHERE user=? AND scope='media'").get(helper.id)!.n, 0);
 });

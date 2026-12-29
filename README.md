@@ -46,7 +46,7 @@ Use a dedicated bot and a dedicated T3 project for the coordinator. The account 
 
 DM `!status` to check connectivity without running a model. New instructions wait for the first successful sync. If you message the bot before then, it asks you to resend once connected and never queues the original instruction. A new text DM starts or resumes one persistent conversation. Use Discord's Reply action on a question to answer it. Quoted replies never start a new conversation. Private file support is optional. Standalone audio is unsupported.
 
-**Follow-up DMs.** By default every DM waits for its own turn. With `COORDINATOR_STEERING=true`, a DM sent while the coordinator is still answering an earlier one joins that turn, in order, and one reply covers them all. The bridge names the exact run, so a DM never joins unrelated work or a question discussion. It queues behind those instead. Each message is queued before it is steered. One that arrives too late therefore keeps its own turn and reply. Follow-ups carry the time they were sent, with a note that they don't answer or approve anything said later. The steering grant can only queue a message to the coordinator conversation and steer a queued message there. If T3 refuses it, DMs queue as before. This state is in memory. After a restart, replies to unfinished turns stay in T3.
+**Follow-up DMs.** By default every DM waits for its own turn. With `COORDINATOR_STEERING=true`, a DM sent while the coordinator is still answering an earlier one joins that turn, in order, and one reply covers them all. The bridge names the exact run, so a DM never joins unrelated work or a question discussion. It queues behind those instead. Each message is queued before it is steered. One that arrives too late therefore keeps its own turn and reply. Follow-ups carry the time they were sent, with a note that they don't answer or approve anything said later. The steering grant can only queue a message to the coordinator conversation and steer a queued message there. If T3 refuses it, new DMs queue as before. A Discord reply or a request decision is not sent another way, and the owner is told it wasn't confirmed. This state is in memory. After a restart, replies to unfinished turns stay in T3.
 
 **Trust boundary.** Anyone controlling the configured Discord account can give instructions to a real agent with the project's permissions. Protect that account, restrict the project and set coordinator instructions there. The local adapter issues temporary T3 sessions with orchestration read and operate scopes. It uses the host CLI for chat and sends polling, question and steering requests only to loopback. DMs and replies are retained in Discord and T3. If the first launch loses its receipt, inspect the dedicated project before recovering the conversation mapping. Never blindly replay a task.
 
@@ -156,6 +156,18 @@ Only the owner and the people or bots given `wake` access can get the coordinato
 - `media` is separate, and neither scope includes the other. Access is never the owner's authority, and messages are never instructions or approval. Discord administrators can't change access. The bridge checks the owner's ID.
 - Grants survive restarts and `!guild off`, but do nothing while the server is off. A revoke also drops that person's waiting mentions.
 - The bot needs Send Messages in Threads to answer in threads. If the command doesn't appear, check that the bot was invited with the `applications.commands` scope, then send `!guild on` again. The bridge sets the bot's complete command list in each server, so don't register others there.
+
+#### Requests for the owner
+
+When someone on a server wants something only the owner can allow, the coordinator can call `guild_request`. The bridge sends the owner a DM card with **Approve** and **Deny**. The card shows the request, its scope, who asked, the channel or thread, and a link to the message. The bridge fills in the source itself.
+
+- Only the owner's button in the owner's DM counts, and the first press is final. A late press just shows what the request became. Open cards expire after three days.
+- A press gives the coordinator one turn marked `[Owner decision · server request card]` with the same details. **The bridge runs nothing and grants nothing.** The coordinator can do just that much, or name the step only the owner can take. Its final text goes to the owner's DM. It can answer the asker once more by passing the request ID to `guild_reply`. A request it closed itself allows that only if the owner replied to its card.
+- The owner can also reply to a card in Discord. The coordinator receives those words with the card's details, and the card stays open. It can send a revised card, which replaces the old one, or close it with `guild_request_close`. No tool can approve.
+- Up to ten requests can be open, three per person. `guild_requests` lists them. During a server turn it shows only that channel's.
+- `!guild off` withdraws that server's open requests and any decision not yet handed over. New cards wait for quiet hours to end unless the owner is active. If the bridge can't confirm a handover, it saves a notice for the owner instead of repeating it.
+
+Settled requests are deleted after ten days without activity on any request for the same message. A decision waiting for T3 is kept until it is handed over.
 
 ### Optional server files
 

@@ -12,7 +12,7 @@ import { Turns } from "./turns.js";
 import { publisher } from "./publish.js";
 import { machines, Router } from "./routing.js";
 import { Fleet } from "./fleet.js";
-import { deliver, openStore, policy, withdrawGuilds } from "./continuity.js";
+import { deliver, enqueue, openStore, policy, resting, withdrawGuilds } from "./continuity.js";
 import { reconcile } from "./handoffs.js";
 import { activityProbe, noteDM } from "./activity.js";
 import { Attachments } from "./attachments.js";
@@ -21,6 +21,7 @@ import { elevenLabs, Speaker, voiceSettings } from "./voice.js";
 import { toVoiceNote } from "./video.js";
 import { GuildChat } from "./guild.js";
 import { onCommand, removeCommands } from "./access.js";
+import { Requests } from "./requests.js";
 import { decider } from "./guild-decisions.js";
 
 const log = (message: string) => console.log(message);
@@ -241,10 +242,21 @@ async function start() {
   const chat = store && guilds ? new GuildChat(store, client.rest, {
     owner: userId, bot: botId, notify: post, report: log,
     decide, attachments, role: id => client.guilds.cache.get(id)?.members?.me?.roles.botRole?.id,
+    parent: id => { const place = client.channels.cache.get(id); return place?.isThread() ? place.parentId ?? undefined : undefined; },
+    off: () => requests?.recheck(),
     turn: compose => coordinator.serverTurn(compose),
     ended: (latest, run) => coordinator.serverTurnEnded(latest, run),
   }) : undefined;
   if (!chat) void removeCommands(file, client.rest, botId).catch(() => log("Server commands not removed. Restart to retry."));
+  const requests = store && chat ? new Requests(store, client.rest, {
+    ...owner, bot: botId, report: log, warn: (id, text) => { enqueue(store, "request#" + id, "task", text); }, hold: () => {
+      if (!resting(store, Date.now(), !!probe)) return false;
+      // The owner may be active in T3. The probe limits how often it looks.
+      void probe?.().catch(() => {});
+      return true;
+    },
+    tell: (id, compose, accepted) => coordinator.decided(id, compose, accepted, send),
+  }) : undefined;
   async function handle(event: Message & { id: string }) {
     if (stopping || !isOwnerDM(owner, event)) return;
     if (store) {
@@ -252,23 +264,28 @@ async function start() {
       catch { log("Could not record DM activity"); }
     }
     const files = attached(event).length > 0;
-    if (event.type === 19 && !files) {
+    const about = requests?.about(event);
+    if (event.type === 19 && !files && !about) {
       const outcome = await bridge.reply(event);
       if (outcome === "invalid") await send("That choice isn't available. Reply to the original question.");
       if (outcome === "denied") await send("T3 rejected my access to this thread. Please answer in T3.");
       if (outcome === "ignored") await send("That reply has no open question. Send a new DM to chat.");
       return;
     }
-    if (!files && (event.type !== 0 || event.message_reference)) return;
+    if (!files && !about && (event.type !== 0 || event.message_reference)) return;
     if (!files && event.content.trim() === "!status") {
       return send("Discord connected · " + machine + (synced ? " · T3 connected" : " · T3 sync pending"));
     }
-    await coordinator.receive(event, send);
+    await coordinator.receive(event, send, about);
   }
   client.on(Events.InteractionCreate, event => {
     if (stopping) return;
     if (event.isChatInputCommand()) {
       void onCommand(event, { db: store, chat, owner: userId, bot: botId }).catch(() => log("Server command failed"));
+      return;
+    }
+    if (requests?.handles(event)) {
+      void requests.click(event).catch(() => log("Server request button not acknowledged"));
       return;
     }
     void onControl(event, { guildId: guild, botId, ownerId: userId }, bridge, coordinator, send)
@@ -292,7 +309,7 @@ async function start() {
     clearTimeout(routingTimer);
     clearTimeout(deliveryTimer);
     clearTimeout(recoveryTimer);
-    await Promise.all([delivery, recovery, chat?.close()]);
+    await Promise.all([delivery, recovery, chat?.close(), requests?.close()]);
     store?.close();
     await routing;
     router?.close();

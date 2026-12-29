@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Client, Events } from "discord.js";
 import { queuePost } from "../src/guild.js";
+import { openRequest } from "../src/requests.js";
 
 const { DISCORD_OWNER_ID: owner, DISCORD_BOT_ID: bot, DISCORD_GUILD_ID: home, STATE_DIRECTORY: state } = process.env;
 const server = "900000000000000002", channel = "910000000000000001", dm = "950000000000000001";
@@ -97,10 +98,18 @@ async function play(client: Client) {
     await until(() => seen.some(s => s.kind === "cli" && String(s.input).startsWith("[Server chat")));
     const db = new DatabaseSync(join(state!, "conversation.sqlite"));
     queuePost(db, ask, "reply", "Public reply");
-    db.close();
     await until(() => posts().length === 2);
-    say(me, "!guild off");
+    openRequest(db, { message: ask, kind: "general", request: "Do the thing", scope: "Once" });
+    db.close();
     await until(() => posts().length === 3);
+    // The owner presses Approve on the card, twice.
+    const sent = posts()[2]!.body as { components: { components: { custom_id: string }[] }[] };
+    for (let i = 0; i < 2; i++) client.emit(Events.InteractionCreate, { applicationId: bot, guildId: null, channelId: dm, user: me,
+      message: { id: "960000000000000003", author: { id: bot }, webhookId: null }, isButton: () => true, isChatInputCommand: () => false,
+      customId: sent.components[0]!.components[0]!.custom_id, update: async (body: object) => { note("update", { body }); } } as never);
+    await until(() => posts().length === 4);
+    say(me, "!guild off");
+    await until(() => posts().length === 5);
     say(guest, "after it is off", mention);
   } else await sleep(2500);
   const before = posts().length;

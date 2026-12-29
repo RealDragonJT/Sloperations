@@ -48,6 +48,8 @@ test("the real bridge starts with server chat, keeps DMs separate and stops clea
   assert.deepEqual(posts.map(p => [p.path, p.body.content]), [
     [dms, "Server chat is on for that server."],
     ["/channels/910000000000000001/messages", "Public reply"],
+    [dms, posts[2]!.body.content],
+    [dms, "PRIVATE answer"],
     [dms, "Server chat is off for that server."],
     [dms, "PRIVATE answer"],
   ]);
@@ -57,11 +59,14 @@ test("the real bridge starts with server chat, keeps DMs separate and stops clea
   assert.match(seen.find(s => s.kind === "answer")!.body.content, /can now wake/);
   assert.deepEqual(seen.filter(s => s.kind === "commands").map(s => [s.path, (s.body as unknown as object[]).length]),
     [1, 0].map(n => ["/applications/920000000000000001/guilds/900000000000000002/commands", n]));
-  // The steering grant carries the owner's DM and nothing from the server.
+  // The steering grant carries the owner's decision and DM, and no server chat.
   const grants = seen.filter(s => s.kind === "grant");
-  assert.equal(grants.length, 1);
+  assert.equal(grants.length, 2);
   assert.equal(grants[0]!.token, "Bearer synthetic-grant");
-  assert.match(grants[0]!.args.message!, /PRIVATE hi/);
+  assert.match(posts[2]!.body.content, /Do the thing/);
+  assert.match(grants[0]!.args.message!, /^\[Owner decision[^]*pressed Approve[^]*Do the thing/);
+  assert.equal(seen.filter(s => s.kind === "update" && s.body.content.includes("Approved")).length, 2);
+  assert.match(grants[1]!.args.message!, /PRIVATE hi/);
   assert.doesNotMatch(out, /failed|Cannot|Error|unhandled/i);
 });
 

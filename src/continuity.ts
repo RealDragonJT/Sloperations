@@ -7,6 +7,7 @@ import type { Attachments } from "./attachments.js";
 import { IntakeError } from "./intake.js";
 import { transaction } from "./handoffs.js";
 import { guildTables } from "./guild.js";
+import { withdrawRequests } from "./requests.js";
 
 export type Profile = Owner & { project: string; bot: string };
 export type Policy = {
@@ -46,6 +47,8 @@ function withdraw(db: DatabaseSync, key: string) {
   transaction(db, () => {
     if (db.prepare("UPDATE profile SET policy=json_remove(policy,'$.guilds') WHERE id=1 AND binding=?").run(key).changes) {
       db.exec("DELETE FROM guild_outbox WHERE sent IS NULL");
+      // An older database has no requests yet.
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guild_requests'").get()) withdrawRequests(db);
     }
   });
 }
@@ -117,6 +120,11 @@ export type Kind = "reminder" | "task" | "social";
 
 export function settings(db: DatabaseSync): Policy {
   return JSON.parse(String(db.prepare("SELECT policy FROM profile WHERE id=1").get()!.policy));
+}
+
+// Quiet hours, unless the owner is active anyway.
+export function resting(db: DatabaseSync, now: number, includeT3: boolean) {
+  return quiet(now, settings(db)) && !active(db, now, includeT3);
 }
 
 const socialLifetime = 15 * 60000;
