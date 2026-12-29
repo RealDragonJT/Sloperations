@@ -17,7 +17,7 @@ import { reconcile } from "./handoffs.js";
 import { activityProbe, noteDM } from "./activity.js";
 import { Attachments } from "./attachments.js";
 import { sendPrivate, sendVoice } from "./private-send.js";
-import { elevenLabs, Speaker, voiceSettings, type Final } from "./voice.js";
+import { elevenLabs, Speaker, voiceSettings } from "./voice.js";
 import { toVoiceNote } from "./video.js";
 
 const log = (message: string) => console.log(message);
@@ -92,7 +92,6 @@ async function start() {
     report: log,
     compact: !!store,
     eventsReady: () => initialized,
-    voice: () => speaker.enabled,
     turns: steering ? new Turns(t3, finalReply(cli), log) : undefined,
     ...owner, project, provider: setting("T3_PROVIDER"), model: setting("T3_MODEL"),
   }, cli);
@@ -223,7 +222,7 @@ async function start() {
   catch { log("Voice replies disabled. Check voice settings."); }
   const speaker = new Speaker({ provider: voice && elevenLabs(voice), encode: toVoiceNote,
     send: sendVoice(client.rest, dm.id, botId), text: post, report: log });
-  const send = (text: string, final?: Final) => final ? speaker.reply(text, final) : post(text);
+  const send = (text: string, id?: string) => id ? speaker.reply(text, id) : post(text);
   async function handle(event: Message & { id: string }) {
     if (stopping || !isOwnerDM(owner, event)) return;
     if (store) {

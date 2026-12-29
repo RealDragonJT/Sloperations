@@ -24,7 +24,6 @@ export type Message = {
   message_reference?: { type?: number; message_id?: string; channel_id?: string; guild_id?: string };
   message_snapshots?: { message?: { attachments?: Attachment[] } }[];
   content: string;
-  flags?: number;
 };
 
 // Forwarded files keep the CDN path of the channel they came from.
