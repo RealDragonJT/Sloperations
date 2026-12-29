@@ -20,6 +20,7 @@ import { sendPrivate, sendVoice } from "./private-send.js";
 import { elevenLabs, Speaker, voiceSettings } from "./voice.js";
 import { toVoiceNote } from "./video.js";
 import { GuildChat } from "./guild.js";
+import { onCommand, removeCommands } from "./access.js";
 import { Requests } from "./requests.js";
 import { decider } from "./guild-decisions.js";
 
@@ -132,6 +133,9 @@ async function start() {
       nextCleanup = Date.now() + 300000;
       try { attachments.clean(); } catch { log("Private attachment cleanup failed"); }
     }
+    // A server turn can outlast the bridge that started it. Without server chat, nothing else ends its limits.
+    const thread = !chat && store.prepare("SELECT 1 FROM guild_turn").get() ? coordinator.threadId() : undefined;
+    if (thread) void t3.idle(thread).then(idle => { if (idle && !stopping) store.exec("DELETE FROM guild_turn"); }).catch(() => {});
     delivery = deliver(store, discord, Date.now, probe, attachments)
       .catch(() => log("Coordinator DM delivery pending"))
       .finally(() => {
@@ -236,12 +240,14 @@ async function start() {
   try { decide = guilds ? decider(process.env) : undefined; }
   catch { log("Server chat decider disabled. Check its settings."); }
   const chat = store && guilds ? new GuildChat(store, client.rest, {
-    owner: userId, bot: botId, notify: post, report: log, decide,
+    owner: userId, bot: botId, notify: post, report: log,
+    decide, attachments, role: id => client.guilds.cache.get(id)?.members?.me?.roles.botRole?.id,
     parent: id => { const place = client.channels.cache.get(id); return place?.isThread() ? place.parentId ?? undefined : undefined; },
     off: () => requests?.recheck(),
     turn: compose => coordinator.serverTurn(compose),
     ended: (latest, run) => coordinator.serverTurnEnded(latest, run),
   }) : undefined;
+  if (!chat) void removeCommands(file, client.rest, botId).catch(() => log("Server commands not removed. Restart to retry."));
   const requests = store && chat ? new Requests(store, client.rest, {
     ...owner, bot: botId, report: log, warn: (id, text) => { enqueue(store, "request#" + id, "task", text); }, hold: () => {
       if (!resting(store, Date.now(), !!probe)) return false;
@@ -274,6 +280,10 @@ async function start() {
   }
   client.on(Events.InteractionCreate, event => {
     if (stopping) return;
+    if (event.isChatInputCommand()) {
+      void onCommand(event, { db: store, chat, owner: userId, bot: botId }).catch(() => log("Server command failed"));
+      return;
+    }
     if (requests?.handles(event)) {
       void requests.click(event).catch(() => log("Server request button not acknowledged"));
       return;

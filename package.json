@@ -10,8 +10,8 @@
   "packageManager": "pnpm@11.1.0",
   "scripts": {
     "build": "tsc",
-    "test": "pnpm build && node --test dist/test/bridge.test.js dist/test/live.test.js dist/test/provision.test.js dist/test/routing.test.js dist/test/panel.test.js dist/test/fleet.test.js dist/test/continuity.test.js dist/test/handoffs.test.js dist/test/activity.test.js dist/test/attachments.test.js dist/test/turns.test.js dist/test/voice.test.js dist/test/guild.test.js dist/test/requests.test.js dist/test/guild-decisions.test.js dist/test/startup.test.js",
-    "test:guild": "pnpm build && node --test dist/test/guild.test.js dist/test/requests.test.js dist/test/guild-decisions.test.js dist/test/startup.test.js",
+    "test": "pnpm build && node --test dist/test/bridge.test.js dist/test/live.test.js dist/test/provision.test.js dist/test/routing.test.js dist/test/panel.test.js dist/test/fleet.test.js dist/test/continuity.test.js dist/test/handoffs.test.js dist/test/activity.test.js dist/test/attachments.test.js dist/test/turns.test.js dist/test/voice.test.js dist/test/guild.test.js dist/test/access.test.js dist/test/guild-media.test.js dist/test/requests.test.js dist/test/guild-decisions.test.js dist/test/startup.test.js",
+    "test:guild": "pnpm build && node --test dist/test/guild.test.js dist/test/access.test.js dist/test/guild-media.test.js dist/test/requests.test.js dist/test/guild-decisions.test.js dist/test/startup.test.js",
     "setup:server": "node dist/src/setup-server.js",
     "start": "node dist/src/live.js",
     "demo": "pnpm build && node dist/src/demo.js"

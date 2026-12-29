@@ -71,7 +71,7 @@ async function setup(t: TestContext) {
     },
     patch: async (path: string, { body }: { body: Card }) => { patches.push({ path, body }); return {}; },
   };
-  const chat = new GuildChat(db, {} as never, { owner: owner.id, bot, turn: async () => ({}), ended: async () => true,
+  const chat = new GuildChat(db, { put: async () => ({}) } as never, { owner: owner.id, bot, turn: async () => ({}), ended: async () => true,
     notify: async () => {}, report: text => { reports.push(text); }, parent: id => id === thread ? lobby : undefined, off: () => live.at(-1)?.recheck(), pace: 100000 });
   const live: Requests[] = [];
   const create = (store = db, to = coordinator, via: unknown = rest, pace = 3) => {
@@ -440,6 +440,10 @@ test("only the owner's answer makes an extra public reply available, once", asyn
   assert.equal(reply(c), "refused", "a question after it closed settles nothing");
   s.db.exec("DELETE FROM guild_outbox");
   assert.equal(reply(b), "refused", "used once, even after the outbox is cleaned");
+  const d = await s.ask({ request: "D" });
+  s.db.prepare("UPDATE guild_requests SET discussed=1,created=? WHERE id=?").run(Date.now() - 73 * 3600000, d.id);
+  assert.equal(closeRequest(s.db, d.id).status, "refused", "too late to close");
+  assert.equal(reply(d), "refused");
 });
 
 test("request text can't disguise links or reorder the card", async t => {

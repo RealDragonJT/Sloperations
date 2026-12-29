@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { REST } from "discord.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { setAccess } from "../src/access.js";
 import { openStore, policy } from "../src/continuity.js";
 import { Coordinator } from "../src/coordinator.js";
 import { GuildChat, guidance, queuePost, recentPosts, type GuildEvent } from "../src/guild.js";
@@ -43,6 +44,7 @@ function setup(t: TestContext, options: { decide?: Decide } = {}) {
   const reopen = (env: NodeJS.ProcessEnv) => openStore(file, "test", profile, policy(env));
   const open = () => reopen({ COORDINATOR_GUILDS: "true" });
   const db = open();
+  for (const guild of [server, "900000000000000002"]) setAccess(db, guild, guest.id, "wake", true); // Gated in access.test.ts.
 
   const reports: string[] = [];
   // One T3 conversation. Runs happen one at a time, in order.
@@ -93,6 +95,7 @@ function setup(t: TestContext, options: { decide?: Decide } = {}) {
   const rest = { fail: undefined as (() => unknown) | undefined, lost: 0, hold: undefined as Promise<void> | undefined };
   const posted = new Map<string, Partial<GuildEvent>>();
   const request = (method: string) => async (path: string, options?: { body?: unknown }) => {
+    if (path.startsWith("/applications/")) return []; // Covered in access.test.ts.
     calls.push({ method, path, body: options?.body as Call["body"] });
     const error = rest.fail?.();
     if (error) throw error;
@@ -561,7 +564,8 @@ test("off also stops a request discord.js is holding for a rate limit", async t 
     await s.chat.close();
     const bodies: string[] = [];
     // The real discord.js client and queue. Only the network call is replaced.
-    const rest = new REST({ retries: 0, makeRequest: (async (_url: string, init: RequestInit) => {
+    const rest = new REST({ retries: 0, makeRequest: (async (url: string, init: RequestInit) => {
+      if (url.includes("/applications/")) return Response.json([]);
       init.signal?.throwIfAborted();
       bodies.push(String(init.body));
       return bodies.length === 1

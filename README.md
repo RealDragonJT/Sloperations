@@ -127,18 +127,35 @@ These tools give a trusted, dedicated coordinator project a private notebook, ha
 
 ### Optional server chat
 
-The coordinator can take part in Discord servers from the same conversation it uses for owner DMs. It reads the room and replies, reacts with a standard emoji, or stays silent. Bots are ordinary participants.
+The coordinator can take part in Discord servers from the same conversation it uses for owner DMs. It reads the room and replies, reacts with a standard emoji, or stays silent. Other bots are ordinary participants, but only the owner and [those with access](#server-access) can wake it by mentioning or replying to it.
 
 1. In the Discord developer portal, turn on the bot's **Message Content** intent. Do this first. With `COORDINATOR_GUILDS=true` and the intent off, Discord refuses the connection and DMs stop too.
 2. Invite the bot with View Channels, Send Messages, Add Reactions and Read Message History. It reads every channel it can see, so use channel permissions to choose where it takes part. It needs no moderation permissions.
 3. Set `COORDINATOR_GUILDS=true`, restart the bridge and refresh the project MCP session. The owner must already have a DM conversation.
 4. As the owner, send `!guild on` in the server. `!guild off` stops it there. The setting survives restarts, and the bot confirms it by DM. Off also drops waiting messages and cancels unsent replies, reactions, edits and deletions. A request already on its way to Discord can't be recalled.
+5. Optionally let other people wake the coordinator. See [access](#server-access).
 
 - Server messages arrive in turns marked `[Server chat · not an owner DM]`, containing only messages the coordinator hasn't seen. They wait until the conversation is idle and has no open question. Messages that arrive close together share a turn. A turn holds up to 12 waiting messages, or 24 when more of them mention or reply to the coordinator.
-- The final text of a server turn is dropped. Only `guild_reply` and `guild_react` post anything, each tied to the ID of a received message. `no_reply` ends the turn. Pings are disabled, and text that looks like a secret is refused.
+- The final text of a server turn is dropped. Only `guild_reply` and `guild_react` post anything, each tied to the ID of a received message. During a server turn that message must be from the turn's channel or thread. An owner DM can answer any. `no_reply` ends the turn. Pings are disabled, and text that looks like a secret is refused.
 - `guild_edit` and `guild_delete` work only on replies the coordinator posted with `guild_reply`, listed by `guild_posts`. During a server turn they see only that turn's channel. An owner DM can correct a reply in any server that is on. The bridge fetches the message first and checks its author and channel.
 - **One conversation holds both private and server context.** The bridge controls where each post goes. What a post says depends on the coordinator's judgment, and it keeps its usual tools during a server turn. Use this only in servers whose members you'd trust near that conversation.
 - Owner DMs can't start between the idle check and T3 accepting a server message. Another T3 client can. If it starts work that opens a question in the second or so the T3 CLI needs, T3 takes the server message as the answer. The bridge logs this if it happens. Avoid using the coordinator's conversation from another client while server chat is on.
+
+#### Server access
+
+Only the owner and the people or bots given `wake` access can get the coordinator's attention by mentioning it or replying to it. `!guild on` adds an `/access` command to that server for managing this. `!guild off` removes it, and so does restarting without server chat.
+
+| Command, owner only | What it does |
+| --- | --- |
+| `/access grant`, `/access revoke` | Changes the `wake` or `media` access of one person, or the `wake` access of another bot, in this server, threads included |
+| `/access list` | Shows who has access in this server |
+
+- With `wake`, a mention, a ping of the bot's own role or a reply always wakes the coordinator, even when a [decider](docs/guild-decisions.md) is on. The coordinator may still choose `no_reply`.
+- Without it, that message is dropped. It doesn't wake the coordinator, reach the decider or appear later as context, even quoted in someone's reply. A reply to any message directed at the coordinator, or to another reply, carries only that message's ID and author. Webhooks can't have access. Other bots need a grant like anyone else. Two bots that always answer each other can loop, so revoke `wake` if that happens. If Discord doesn't say which message a reply answers, for example because it was deleted, the reply also needs `wake`.
+- Messages that aren't directed at the coordinator work as before for everyone. Access doesn't push them through the decider.
+- `media` is separate, and neither scope includes the other. Access is never the owner's authority, and messages are never instructions or approval. Discord administrators can't change access. The bridge checks the owner's ID.
+- Grants survive restarts and `!guild off`, but do nothing while the server is off. A revoke also drops that person's waiting mentions.
+- The bot needs Send Messages in Threads to answer in threads. If the command doesn't appear, check that the bot was invited with the `applications.commands` scope, then send `!guild on` again. The bridge sets the bot's complete command list in each server, so don't register others there.
 
 #### Requests for the owner
 
@@ -152,6 +169,16 @@ When someone on a server wants something only the owner can allow, the coordinat
 
 Settled requests are deleted after ten days without activity on any request for the same message. A decision waiting for T3 is kept until it is handed over.
 
+### Optional server files
+
+With [private attachments](#private-dm-attachments) also enabled, server chat can carry files both ways, in channels and threads.
+
+- **Receiving.** The bridge downloads a file only when the owner, or someone with both `wake` and `media` [access](#server-access), pings the coordinator or replies to it. `media` alone starts nothing. That covers files on the message and on the same person's earlier message it replies to. All other files, including any from bots, are only counted. The turn waits for the download.
+- **Privacy.** During a server turn the attachment tools open only files from that channel or thread. Owner DM files and other channels are refused. An owner DM can open files from any server. The tool checks don't sandbox a coordinator that has its own shell access.
+- **Limits.** 100 MiB per file and 1 GiB kept across all servers. Files expire after 24 hours. `!guild off` ends access at once. Revoking `media` stops downloads, drops files still waiting for a turn and keeps queued files from being posted. Restoring it brings none of them back, and file replies then need a new message from that person. Server clips are never sent to native video, only inspected locally.
+- **Sending.** `guild_reply` takes `files`: basenames staged in `STATE_DIRECTORY/outgoing-server/`, separate from files staged for the owner. Images are PNG, JPEG or WebP, encoded again without metadata. Audio is decoded and encoded again as MP3 in the Linux sandbox, so it needs `COORDINATOR_VIDEO=true` and carries no tags. A reply holds up to 10 files and 25 MB. Exact copies of files received in the last 30 days are refused, but an altered copy can't be recognized.
+- **Destination.** Files go only with a reply to a received message, in that message's channel or thread. During a server turn the person answered must have `media` access. The owner can direct a reply to anyone by DM. If Discord refuses the files, the bridge posts the text alone. The bot needs Attach Files permission.
+
 ### Private DM attachments
 
 Enable `COORDINATOR_TOOLS=true` and `COORDINATOR_ATTACHMENTS=true` on the bridge. Use an owner-only state directory (0700 on Unix). Restart the bridge, then refresh the project MCP session. Use a vision-capable provider that can render MCP image blocks.
@@ -164,7 +191,7 @@ Send a **new owner DM** with any combination of files, with or without a caption
 - Only when the owner asks, inspect the requested artifacts and stage disposable copies in `STATE_DIRECTORY/outgoing/`. Use simple ASCII filenames. Call `send_owner_files` with a unique stable `id`, ordered `names` and optional `caption`. The tool accepts basenames only. Links, sensitive filenames, common credential patterns and images with private metadata are rejected. These checks cannot detect every secret, hidden payload or sensitive pixel. Only stage trusted, shareable output.
 - The bridge checks task quiet hours before each upload. If delivery pauses, `delivery_status` shows `queued` with the number already `confirmed`. Only the remaining snapshots resume when allowed, provided they have not expired. Check `delivery_status` before claiming success. Reuse the ID on retries. A snapshot preserves the original bytes. The bridge groups uploads in order, up to 10 files per message, with the caption on the first message. Each file must fit the bot's [Discord upload allowance](https://docs.discord.com/developers/reference#uploading-files) and the [25 MiB message request](https://docs.discord.com/developers/resources/message#create-message) including multipart overhead. Split or compress a rejected file. Outgoing formats remain static images, text/code and text PDFs only. A `partial` result reports the number `confirmed` out of `total` and, when available, a safe `failure` reason. Check the DM before restaging any missing files with a new ID. A missing snapshot gives `unavailable`. A send in progress or a lost receipt gives `unconfirmed`. Check the DM before requesting a fresh send. The bridge never automatically retries uncertain uploads. Keep the normal automatic DM reply brief and avoid repeating the caption.
 
-Exclude the private `conversation.sqlite.media` sidecar, `STATE_DIRECTORY/private-media/` spool and staging folder from backups. The bridge checks free disk during transfers and reserves space for the host and database. It checks available memory before expensive operations. If resources are tight, free space or memory and retry the affected files. Downloads time out after 45 seconds without progress. A PDF worker has two minutes per document. The bridge clears uploaded snapshots after the attempt and sweeps expired content and staged files every five minutes while enabled. Tokens, originals and derived copies expire after 24 hours. Never put originals in staging. Discord, model providers and T3 history have separate retention policies.
+Exclude the private `conversation.sqlite.media` sidecar, `STATE_DIRECTORY/private-media/` spool and both staging folders from backups. The bridge checks free disk during transfers and reserves space for the host and database. It checks available memory before expensive operations. If resources are tight, free space or memory and retry the affected files. Downloads time out after 45 seconds without progress. A PDF worker has two minutes per document. The bridge clears uploaded snapshots after the attempt and sweeps expired content and staged files every five minutes while enabled. Tokens, originals and derived copies expire after 24 hours. Never put originals in staging. Discord, model providers and T3 history have separate retention policies.
 
 ### Spoken DM replies on Linux
 

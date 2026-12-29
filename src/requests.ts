@@ -18,7 +18,7 @@ export const requestTables = `
   CREATE TABLE IF NOT EXISTS guild_requests (
     id TEXT PRIMARY KEY, message TEXT NOT NULL, guild TEXT NOT NULL, channel TEXT NOT NULL, parent TEXT,
     asker TEXT NOT NULL, kind TEXT NOT NULL, request TEXT NOT NULL, scope TEXT NOT NULL, status TEXT NOT NULL,
-    created INTEGER NOT NULL, decided INTEGER, card TEXT, shown TEXT, told INTEGER NOT NULL DEFAULT 0,
+    said INTEGER NOT NULL, created INTEGER NOT NULL, decided INTEGER, card TEXT, shown TEXT, told INTEGER NOT NULL DEFAULT 0,
     discussed INTEGER NOT NULL DEFAULT 0, followed INTEGER NOT NULL DEFAULT 0
   );
 `;
@@ -54,9 +54,9 @@ export function openRequest(db: DatabaseSync, ask: Ask) {
   return transaction(db, () => {
     expire(db);
     // An earlier request keeps its source, so it can be revised after the message itself is forgotten.
-    const source = db.prepare(`SELECT guild,channel,asker,parent FROM (
-      SELECT message,guild,channel,json_remove(asker,'$.threadIn') AS asker,json_extract(asker,'$.threadIn') AS parent FROM guild_messages JOIN guild_askers USING(message)
-      UNION ALL SELECT message,guild,channel,asker,parent FROM guild_requests
+    const source = db.prepare(`SELECT guild,channel,asker,parent,said FROM (
+      SELECT message,guild,channel,json_remove(asker,'$.threadIn') AS asker,json_extract(asker,'$.threadIn') AS parent,at AS said FROM guild_messages JOIN guild_askers USING(message)
+      UNION ALL SELECT message,guild,channel,asker,parent,said FROM guild_requests
     ) AS source WHERE message=? AND ${inScope} LIMIT 1`).get(ask.message);
     if (!source) return { status: "refused", reason: "Unknown message in this channel, or server chat is off." };
     // Compare only with the latest one, so an older approval can't stand in for a later revision.
@@ -69,9 +69,9 @@ export function openRequest(db: DatabaseSync, ask: Ask) {
       return { status: "refused", reason: "Too many open requests. Wait for the owner." };
     }
     const id = randomBytes(12).toString("hex");
-    db.prepare(`INSERT INTO guild_requests(id,message,guild,channel,parent,asker,kind,request,scope,status,created)
-      VALUES (?,?,?,?,?,?,?,?,?,'pending',?)`)
-      .run(id, ask.message, source.guild!, source.channel!, source.parent!, source.asker!, ask.kind, request, scope, Date.now());
+    db.prepare(`INSERT INTO guild_requests(id,message,guild,channel,parent,asker,kind,request,scope,status,said,created)
+      VALUES (?,?,?,?,?,?,?,?,?,'pending',?,?)`)
+      .run(id, ask.message, source.guild!, source.channel!, source.parent!, source.asker!, ask.kind, request, scope, source.said!, Date.now());
     return context(db.prepare("SELECT * FROM guild_requests WHERE id=?").get(id) as Row);
   });
 }
@@ -84,17 +84,22 @@ export function listRequests(db: DatabaseSync) {
 
 // Never records a decision. Only the owner's button can approve or deny.
 export function closeRequest(db: DatabaseSync, id: string) {
+  expire(db);
   const closed = db.prepare(`UPDATE guild_requests AS source SET status='closed',decided=?
     WHERE id=? AND status='pending' AND ${inScope}`).run(Date.now(), id).changes;
   return { status: closed ? "closed" : "refused" };
 }
 
-// Claims the one extra reply to the original message. Only the owner's button, or
+// Finds where the one extra reply to the original message goes. Only the owner's button, or
 // their reply to a card that was then closed, makes it available.
 export function followUp(db: DatabaseSync, id: string, message: string) {
-  return db.prepare(`UPDATE guild_requests AS source SET followed=1 WHERE id=? AND message=? AND followed=0
-    AND (status IN ('approved','denied') OR (status='closed' AND discussed=1)) AND ${inScope}
-    RETURNING guild,channel`).get(id, message);
+  return db.prepare(`SELECT guild,channel FROM guild_requests AS source WHERE id=? AND message=? AND followed=0
+    AND (status IN ('approved','denied') OR (status='closed' AND discussed=1)) AND ${inScope}`).get(id, message);
+}
+
+// Claims it, in the same transaction and only once nothing else can refuse the reply.
+export function useFollowUp(db: DatabaseSync, id: string) {
+  db.prepare("UPDATE guild_requests SET followed=1 WHERE id=?").run(id);
 }
 
 const labels: Record<Status, string> = {

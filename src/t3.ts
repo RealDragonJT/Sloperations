@@ -120,6 +120,16 @@ export class T3 {
     }
   }
 
+  // Nothing running, queued or waiting for an answer.
+  async idle(threadId: string) {
+    const data = await this.tool("t3_thread_read", { threadId, ...metadataOnly });
+    if (!record(data) || !record(data.thread) || data.thread.threadId !== threadId || !Array.isArray(data.recentRuns)) {
+      throw new Error("Invalid thread metadata");
+    }
+    return data.thread.activeRunId == null && data.thread.pendingRequestCount === 0 &&
+      data.recentRuns.every(run => record(run) && ["completed", "failed", "interrupted", "cancelled", "rolled_back"].includes(String(run.status)));
+  }
+
   async ownerActivity(threadId: string, projectId: string, now: number) {
     if (this.environmentId) throw new Error("Activity is local only");
     const data = await this.tool("t3_thread_read", { threadId, ...activityPage });
