@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import { REST } from "discord.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { openStore, policy } from "../src/continuity.js";
@@ -329,6 +330,11 @@ test("the coordinator can edit or delete only its own server replies", async t =
   assert.equal(s.calls.filter(c => c.method === "patch").length, 1);
 
   s.posted.set(message!, real);
+  // A deletion that failed can be asked for again.
+  s.rest.fail = () => Object.assign(new Error(), { status: 403 });
+  queuePost(s.db, message!, "delete");
+  await until(() => s.reports.at(-1) === "Server chat delete not confirmed");
+  s.rest.fail = undefined;
   assert.equal(queuePost(s.db, message!, "delete").status, "queued");
   await until(() => recentPosts(s.db).length === 0);
   assert.deepEqual(s.calls.slice(-2).map(c => [c.method, c.path]), [["get", route], ["delete", route]]);
@@ -547,4 +553,32 @@ test("a server message T3 never accepted doesn't limit the owner DM waiting behi
   s.finish(s.runs[0]!, "Done");
   await private_;
   assert.deepEqual(s.reports, ["Server chat turn not confirmed. Not retried."]);
+});
+
+test("off also stops a request discord.js is holding for a rate limit", async t => {
+  for (const off of [false, true]) {
+    const s = setup(t);
+    await s.chat.close();
+    const bodies: string[] = [];
+    // The real discord.js client and queue. Only the network call is replaced.
+    const rest = new REST({ retries: 0, makeRequest: (async (_url: string, init: RequestInit) => {
+      init.signal?.throwIfAborted();
+      bodies.push(String(init.body));
+      return bodies.length === 1
+        ? new Response(JSON.stringify({ retry_after: 0.3, global: false }), { status: 429,
+          headers: { "retry-after": "0.3", "content-type": "application/json" } })
+        : Response.json({ id: "960000000000000500" });
+    }) as never }).setToken("synthetic");
+    const chat = new GuildChat(s.db, rest, { owner: owner.id, bot: self.id, turn: async () => ({}), ended: async () => true,
+      notify: async () => {}, report: () => {}, pace: 5 });
+    s.closers.push(() => chat.close());
+    await chat.receive(event(owner, "!guild on"));
+    const ask = mention("hi");
+    await chat.receive(ask);
+    queuePost(s.db, ask.id, "reply", "hello");
+    await until(() => bodies.length === 1);
+    if (off) await chat.receive(event(owner, "!guild off"));
+    await sleep(700);
+    assert.equal(bodies.length, off ? 1 : 2, "discord.js would otherwise send it later");
+  }
 });

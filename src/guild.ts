@@ -107,6 +107,7 @@ export class GuildChat {
   private flushing: Promise<void> | undefined;
   private poll: NodeJS.Timeout;
   private stopping = false;
+  private sending: { guild: string; abort: AbortController } | undefined;
   private readonly pace: number;
 
   constructor(private db: DatabaseSync, private rest: Pick<REST, "get" | "post" | "put" | "patch" | "delete">, private options: Options) {
@@ -159,6 +160,8 @@ export class GuildChat {
       this.db.prepare("DELETE FROM guild_messages WHERE guild=?").run(guild);
     });
     if (on) return;
+    // discord.js can hold a request back for a rate limit. Stop that one too.
+    if (this.sending?.guild === guild) this.sending.abort.abort();
     for (const [channel, room] of this.rooms) {
       if (room.guild !== guild) continue;
       clearTimeout(room.timer);
@@ -232,12 +235,15 @@ export class GuildChat {
       const live = () => this.enabled(row.guild) &&
         !!this.db.prepare("SELECT 1 FROM guild_outbox WHERE id=? AND sent=?").get(row.id, claim);
       for (let attempt = 0; attempt < 3 && live(); attempt++) {
-        try { await this.act(row, live); break; }
+        this.sending = { guild: row.guild, abort: new AbortController() };
+        try { await this.act(row, live, this.sending.abort.signal); break; }
         catch (error) {
           const status = Number((error as { status?: number }).status);
           if (attempt === 2 || (status >= 400 && status < 500 && status !== 408)) {
             // Never include the error or the text. Either could repeat a message.
             this.options.report("Server chat " + row.action + " not confirmed");
+            // Only a reply is unsafe to ask for again.
+            if (row.action !== "reply") this.db.prepare("DELETE FROM guild_outbox WHERE id=?").run(row.id);
             break;
           }
           await sleep(this.pace * 2 ** attempt);
@@ -247,20 +253,20 @@ export class GuildChat {
   }
 
   // Every request is safe to repeat. Discord ignores a second reply with the same nonce.
-  private async act({ id, guild, channel, message, action, value }: Row, live: () => boolean) {
+  private async act({ id, guild, channel, message, action, value }: Row, live: () => boolean, signal: AbortSignal) {
     const route = Routes.channelMessage(channel, message);
     const content = { content: value, allowed_mentions: { parse: [] }, flags: 4 };
     if (action === "react") {
-      await this.rest.put(Routes.channelMessageOwnReaction(channel, message, encodeURIComponent(value!)));
+      await this.rest.put(Routes.channelMessageOwnReaction(channel, message, encodeURIComponent(value!)), { signal });
     } else if (action === "reply") {
-      const posted = await this.rest.post(Routes.channelMessages(channel), { body: {
+      const posted = await this.rest.post(Routes.channelMessages(channel), { signal, body: {
         ...content, nonce: createHash("sha256").update(id).digest("hex").slice(0, 24), enforce_nonce: true,
         message_reference: { message_id: message, channel_id: channel, guild_id: guild, fail_if_not_exists: true },
       } }) as { id: string };
       this.db.prepare("INSERT OR IGNORE INTO guild_posts VALUES (?,?,?,?,?)").run(posted.id, guild, channel, message, Date.now());
     } else {
       // Discord lets moderators delete anyone's message. Check whose this is first.
-      const found = await this.rest.get(route).catch(error => {
+      const found = await this.rest.get(route, { signal }).catch(error => {
         if (error?.status === 404) this.db.prepare("DELETE FROM guild_posts WHERE message=?").run(message);
         throw error;
       }) as GuildEvent;
@@ -268,9 +274,9 @@ export class GuildChat {
         throw Object.assign(new Error("Not the coordinator's message"), { status: 403 });
       }
       if (!live()) return;
-      if (action === "edit") await this.rest.patch(route, { body: content });
+      if (action === "edit") await this.rest.patch(route, { signal, body: content });
       else {
-        await this.rest.delete(route);
+        await this.rest.delete(route, { signal });
         this.db.prepare("DELETE FROM guild_posts WHERE message=?").run(message);
       }
     }
