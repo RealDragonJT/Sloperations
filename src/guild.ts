@@ -146,7 +146,7 @@ export class GuildChat {
     // Drop old background first, so a busy channel can't push out a message to the coordinator.
     const extra = room.lines.length > 12 ? room.lines.findIndex(line => !room.addressed.has(line.id)) : -1;
     if (extra >= 0) room.lines.splice(extra, 1);
-    else if (room.lines.length > 24) room.lines.shift();
+    else if (room.lines.length > 24) room.addressed.delete(room.lines.shift()!.id);
     // A webhook feed is background unless it addresses the coordinator. Bots are ordinary participants.
     if (addressed || !event.webhook_id) this.schedule(event.channel_id, room, this.pace * 1.5);
   }

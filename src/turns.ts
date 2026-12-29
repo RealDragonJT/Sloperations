@@ -19,6 +19,7 @@ const finished = new Set(["completed", "failed", "interrupted", "cancelled", "ro
 // keeps its own queued turn. Runs in memory only.
 export class Turns {
   private waiting: Entry[] = [];
+  private queued = new Set<string>();
   private loop: Promise<void> | undefined;
   private stopping = false;
   private readonly pace: number;
@@ -42,7 +43,9 @@ export class Turns {
     return !wait.timedOut && finished.has(wait.status);
   }
 
-  // True only when nothing is running, queued or waiting for an answer.
+  owns(run: string) { return this.queued.has(run); }
+
+  // Set only when nothing is running, queued or waiting for an answer.
   async quiet(thread: string) {
     const page = await this.api.progress(thread);
     if (this.active || page.active || page.pending || [...page.runs.values()].some(r => !finished.has(r.status))) return;
@@ -55,6 +58,8 @@ export class Turns {
   // Rejects with ResponseDenied only when T3 certainly did not take it.
   async submit(thread: string, id: string, prompt: string, alone: boolean, send: Entry["send"]) {
     const sent = await this.queue(thread, id, prompt);
+    this.queued.add(sent.runId);
+    if (this.queued.size > 100) this.queued.delete(this.queued.values().next().value!);
     let entry!: Entry;
     const done = new Promise<void>((resolve, reject) => {
       entry = { ...sent, queued: sent.runId, alone, cancelled: false, steered: false, send, resolve, reject };

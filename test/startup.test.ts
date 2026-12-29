@@ -2,15 +2,18 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
+import { openStore, policy } from "../src/continuity.js";
+import { queuePost } from "../src/guild.js";
 
 type Entry = { kind: string; intents: number; args: string[] & Record<string, string>; input: string; token: string;
   method: string; path: string; body: { content: string; message_reference?: { message_id: string } } };
 
 // Runs the real entry point in its own process. See startup-mocks.ts.
-async function run(t: TestContext, extra: NodeJS.ProcessEnv) {
+async function run(t: TestContext, extra: NodeJS.ProcessEnv, prepare = (_file: string) => {}) {
   const dir = mkdtempSync(join(tmpdir(), "startup-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const name of ["discord", "grant"]) writeFileSync(join(dir, name), "synthetic-" + name);
@@ -18,7 +21,9 @@ async function run(t: TestContext, extra: NodeJS.ProcessEnv) {
   db.exec("CREATE TABLE conversation (owner TEXT, channel TEXT, project TEXT, thread TEXT, PRIMARY KEY(owner, channel, project))");
   db.prepare("INSERT INTO conversation VALUES (?,?,?,?)").run("930000000000000001", "950000000000000001", "test", "chat");
   db.close();
-  const child = spawn(process.execPath, ["--import", "./dist/test/startup-mocks.js", "dist/src/live.js"], { env: {
+  const file = join(dir, "conversation.sqlite");
+  prepare(file);
+  const child = spawn(process.execPath, ["--import", new URL("./startup-mocks.js", import.meta.url).href, fileURLToPath(new URL("../src/live.js", import.meta.url))], { env: {
     PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
     STATE_DIRECTORY: dir, DISCORD_TOKEN_FILE: join(dir, "discord"), T3_ANSWER_TOKEN_FILE: join(dir, "grant"),
     DISCORD_OWNER_ID: "930000000000000001", DISCORD_BOT_ID: "920000000000000001", DISCORD_GUILD_ID: "900000000000000001",
@@ -30,7 +35,7 @@ async function run(t: TestContext, extra: NodeJS.ProcessEnv) {
   child.stderr.on("data", d => { out += d; });
   const code = await new Promise(resolve => child.once("close", resolve));
   const seen = out.split("\n").filter(l => l.startsWith("@")).map(l => JSON.parse(l.slice(1))) as Entry[];
-  return { code, out, seen, posts: seen.filter(s => s.kind === "rest"), sends: seen.filter(s => s.kind === "cli" && s.args[1] === "send") };
+  return { file, code, out, seen, posts: seen.filter(s => s.kind === "rest"), sends: seen.filter(s => s.kind === "cli" && s.args[1] === "send") };
 }
 const dms = "/channels/950000000000000001/messages";
 
@@ -67,4 +72,20 @@ test("server chat refuses to start without its required settings", { timeout: 40
   const { code, seen } = await run(t, { COORDINATOR_GUILDS: "true", COORDINATOR_TOOLS: "false" });
   assert.equal(code, 1);
   assert.equal(seen.length, 0);
+});
+
+test("restarting without coordinator tools also withdraws server chat", { timeout: 40000 }, async t => {
+  const message = "940000000000000001";
+  const { code, out, file } = await run(t, { COORDINATOR_TOOLS: "false" }, path => {
+    const db = openStore(path, "test", { userId: "930000000000000001", dmChannelId: "950000000000000001", project: "test",
+      bot: "920000000000000001" }, policy({ COORDINATOR_GUILDS: "true" }));
+    db.exec(`INSERT INTO guilds VALUES ('1',1); INSERT INTO guild_messages VALUES ('${message}','1','1',1)`);
+    assert.equal(queuePost(db, message, "reply", "unsent").status, "queued");
+    db.close();
+  });
+  assert.equal(code, 0, out);
+  const db = new DatabaseSync(file);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM guild_outbox").get()!.n, 0);
+  assert.equal(queuePost(db, message, "react", "👍").status, "refused");
+  db.close();
 });

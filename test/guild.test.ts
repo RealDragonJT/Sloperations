@@ -46,7 +46,7 @@ function setup(t: TestContext, options: { decide?: Decide } = {}) {
   const reports: string[] = [];
   // One T3 conversation. Runs happen one at a time, in order.
   const runs: Run[] = [];
-  const host = { pending: 0, lose: false, answered: 0, submitting: 0, gate: Promise.resolve() };
+  const host = { pending: 0, lose: false, reject: false, answered: 0, submitting: 0, gate: Promise.resolve() };
   const start = () => {
     if (!runs.some(r => r.status === "running")) {
       const queued = runs.find(r => r.status === "queued");
@@ -81,6 +81,7 @@ function setup(t: TestContext, options: { decide?: Decide } = {}) {
       host.answered++;
       return JSON.stringify({ threadId: "chat", requestId: "q", delivery: "answered" });
     }
+    if (host.reject) throw new Error("Never accepted");
     const run = add(input!);
     if (host.lose) throw new Error("Lost contact");
     return JSON.stringify({ threadId: "chat", runId: run.id, messageId: "m:" + run.id, delivery: "started" });
@@ -388,7 +389,10 @@ test("a server turn can only list, edit or delete replies in its own channel", a
   await until(() => s.reports.length === 1);
   await sleep(60);
   check(ids[0]!);
+  // A replacement bridge takes over from the stored row alone.
+  await s.chat.close();
   const reopened = s.open(), second = s.create(reopened);
+  s.closers.push(async () => { await second.close(); reopened.close(); });
   await sleep(60);
   check(ids[0]!);
   assert.equal(queuePost(s.db, ids[0]!, "edit", "fixed").status, "queued");
@@ -399,8 +403,6 @@ test("a server turn can only list, edit or delete replies in its own channel", a
   s.finish(s.runs.at(-2)!, "");
   assert.equal(s.runs.at(-1)!.status, "running");
   await until(() => recentPosts(s.db).length === 3);
-  await second.close();
-  reopened.close();
   assert.equal(queuePost(s.db, ids[1]!, "edit", "fixed").status, "queued");
   assert.equal(queuePost(s.db, ids[2]!, "delete").status, "queued");
   s.finish(s.runs.at(-1)!, "Done");
@@ -518,4 +520,27 @@ test("a message answered through the CLI's question path is reported", async t =
   await until(() => s.reports.length === 1);
   assert.deepEqual(s.reports, ["A server message answered an open T3 question. Check T3."]);
   s.host.pending = 0;
+});
+
+test("a server message T3 never accepted doesn't limit the owner DM waiting behind it", async t => {
+  const s = setup(t);
+  await s.on();
+  for (const channel of [lobby, "910000000000000002"]) {
+    s.db.prepare("INSERT INTO guild_posts VALUES (?,?,?,'1',1)").run("96000000000000099" + channel.at(-1), server, channel);
+  }
+  let fail = () => {};
+  s.host.gate = new Promise(done => { fail = done; });
+  s.host.reject = true;
+  await s.chat.receive(mention("hello"));
+  await until(() => s.host.submitting === 1);
+  const private_ = s.dm("fix both");
+  assert.equal(recentPosts(s.db).length, 1);
+  fail();
+  await until(() => s.runs.length === 1);
+  assert.ok(s.runs[0]!.prompt.startsWith("[Owner DM"));
+  await until(() => recentPosts(s.db).length === 2);
+  assert.equal(s.runs[0]!.status, "running", "freed while the DM is still being answered");
+  s.finish(s.runs[0]!, "Done");
+  await private_;
+  assert.deepEqual(s.reports, ["Server chat turn not confirmed. Not retried."]);
 });

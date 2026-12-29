@@ -190,13 +190,17 @@ export class Coordinator {
   }
 
   // Without a receipt, the first run after the last known one is the server turn.
+  // If that is an owner DM, which had to wait, T3 never took the server message.
   async serverTurnEnded(latest: number, run: string | null) {
     const { turns } = this.config;
     const thread = this.threadId();
     if (!turns || !thread) return false;
     try {
       const { runs } = await turns.check(thread);
-      run ??= [...runs].filter(([, r]) => r.ordinal > latest).sort((a, b) => a[1].ordinal - b[1].ordinal)[0]?.[0] ?? null;
+      if (!run) {
+        run = [...runs].filter(([, r]) => r.ordinal > latest).sort((a, b) => a[1].ordinal - b[1].ordinal)[0]?.[0] ?? null;
+        if (run && turns.owns(run)) return true;
+      }
       if (run) return await turns.ended(thread, run);
     } catch { /* The run may be unreadable. An idle conversation still settles it. */ }
     return !!await turns.quiet(thread).catch(() => undefined);

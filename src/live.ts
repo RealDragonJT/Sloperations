@@ -12,7 +12,7 @@ import { Turns } from "./turns.js";
 import { publisher } from "./publish.js";
 import { machines, Router } from "./routing.js";
 import { Fleet } from "./fleet.js";
-import { deliver, openStore, policy } from "./continuity.js";
+import { deliver, openStore, policy, withdrawGuilds } from "./continuity.js";
 import { reconcile } from "./handoffs.js";
 import { activityProbe, noteDM } from "./activity.js";
 import { Attachments } from "./attachments.js";
@@ -84,6 +84,7 @@ async function start() {
   const project = setting("T3_PROJECT");
   const store = process.env.COORDINATOR_TOOLS === "true"
     ? openStore(file, project, { ...owner, project, bot: botId }, policy(process.env)) : undefined;
+  if (!store) withdrawGuilds(file, { ...owner, project, bot: botId });
   const attachments = store && process.env.COORDINATOR_ATTACHMENTS === "true"
     ? new Attachments(store, file, process.env.COORDINATOR_VIDEO === "true") : undefined;
   const discord: Discord = {
