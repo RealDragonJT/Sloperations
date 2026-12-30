@@ -14,6 +14,7 @@ import { setAccess } from "../src/access.js";
 import { Attachments } from "../src/attachments.js";
 import { openStore, policy } from "../src/continuity.js";
 import { GuildChat, guidance, queuePost, turnKey, type GuildEvent } from "../src/guild.js";
+import { fetchFiles } from "../src/shared-files.js";
 import { MiB, sensitive, type Attachment, type Upload } from "../src/media.js";
 import { Requests } from "../src/requests.js";
 
@@ -28,8 +29,9 @@ const file = (channel: string, filename = "PRIVATE-name.png", extra: Partial<Att
   const id = String(970000000000000000n + BigInt(++next));
   return { id, filename, size: 1, url: "https://cdn.discordapp.com/attachments/" + channel + "/" + id + "/x?ex=signed", ...extra };
 };
+const sentAt = (ms: number) => String((BigInt(ms - 1420070400000) << 22n) + BigInt(++next)); // As Discord builds IDs.
 const event = (author: GuildEvent["author"], content: string, extra: Partial<GuildEvent> = {}): GuildEvent => ({
-  id: String(940000000000000000n + BigInt(++next)), guild_id: server, channel_id: lobby, author, content,
+  id: sentAt(Date.now()), guild_id: server, channel_id: lobby, author, content,
   type: extra.referenced_message ? 19 : 0, ...extra });
 const ask = (author: GuildEvent["author"], extra: Partial<GuildEvent> = {}) => event(author, "look", { mentions: [self], ...extra });
 const png = (color = "red") => sharp({ create: { width: 40, height: 20, channels: 3, background: color } }).png().toBuffer();
@@ -972,4 +974,88 @@ test("a fetch uses what Discord returns now", async t => {
   // A failed attempt can be repeated.
   s.discord.set(forged, { ...s.discord.get(forged)!, attachments: [file(lobby)] });
   assert.equal((await s.grab(forged)).files.length, 1);
+});
+
+test("an edit can't open a message that was dropped, or one from before a wake revoke", async t => {
+  const s = await setup(t);
+  setAccess(s.db, server, artist.id, "media", true);
+  const dropped = ask(artist, { attachments: [file(lobby)] });
+  await s.say(dropped);
+  setAccess(s.db, server, artist.id, "wake", true);
+  s.turn.busy = true;
+  const revoked = ask(artist, { attachments: [file(lobby)] });
+  await s.say(revoked);
+  await until(() => s.cdn.urls.length === 1);
+  await sleep(30);
+  setAccess(s.db, server, artist.id, "wake", false);
+  s.chat.dropRevoked(server, artist.id);
+  for (const e of [dropped, revoked]) {
+    const edited = { ...e, content: "HIDDEN", mentions: [], edited_timestamp: "2026-12-29T00:00:00Z" };
+    s.discord.set(e.id, edited);
+    await s.say(event(owner, "look at this", { referenced_message: edited }));
+  }
+  s.turn.busy = false;
+  await until(() => s.prompts.length === 1);
+  assert.deepEqual(s.lines().map((l: { replyTo: object }) => l.replyTo), [dropped, revoked].map(e => ({ id: e.id, from: artist.id })));
+  assert.doesNotMatch(s.prompts[0]!, /HIDDEN/);
+  assert.deepEqual(await s.call("guild_files", {}), []);
+  for (const e of [dropped, revoked]) assert.match((await s.grab(e.id)).error, /No files/);
+});
+
+test("a message delivered late still counts from when it was sent", async t => {
+  const s = await setup(t);
+  setAccess(s.db, server, artist.id, "media", true);
+  const before = [event(artist, "a", { attachments: [file(lobby)] }), event(owner, "b", { attachments: [file(lobby)] })];
+  await sleep(5);
+  for (const on of [false, true]) setAccess(s.db, server, artist.id, "media", on);
+  await s.say(before[0]!);
+  await until(() => s.prompts.length === 1);
+  assert.match((await s.grab(before[0]!.id)).error, /post the file again/);
+  await s.end();
+  for (const how of ["off", "on"]) await s.chat.receive(event(owner, "!guild " + how));
+  await s.say(before[1]!);
+  await until(() => s.prompts.length === 2);
+  assert.match((await s.grab(before[1]!.id)).error, /No files/);
+  assert.equal(s.cdn.urls.length, 0);
+});
+
+test("a finished fetch is handed over once, but not after a revoke", async t => {
+  const s = await setup(t);
+  setAccess(s.db, server, artist.id, "media", true);
+  const e = event(artist, "two", { attachments: [file(lobby), file(lobby, "x.png", { url: "https://example.com/x.png" })] });
+  await s.say(e);
+  await until(() => s.prompts.length === 1);
+  let go = () => {};
+  s.cdn.gate = new Promise(done => { go = done; });
+  // The tool gives up before the download ends.
+  assert.match(String((await fetchFiles(s.db, s.files, e.id, 50) as { status: string }).status), /Still downloading/);
+  await until(() => s.cdn.urls.length === 1);
+  go();
+  await until(() => !!s.db.prepare("SELECT 1 FROM guild_fetches WHERE result IS NOT NULL").get());
+  const got = await s.grab(e.id);
+  assert.deepEqual([got.files.length, got.unavailable.length, s.cdn.urls.length], [1, 1, 1]);
+  assert.equal((await s.grab(e.id)).files.length, 1, "asking again retries");
+  assert.equal(s.cdn.urls.length, 2);
+  // Finished, but access ends before the tool collects it.
+  s.db.prepare("UPDATE guild_fetches SET given=0").run();
+  for (const on of [false, true]) setAccess(s.db, server, artist.id, "media", on);
+  const late = await s.grab(e.id);
+  assert.ok(late.error && !late.files);
+});
+
+test("a forwarded file without text can be fetched, and nothing is noted while attachments are off", async t => {
+  const s = await setup(t);
+  const e = event(owner, "", { message_reference: { type: 1, channel_id: thread }, message_snapshots: [{ message: { attachments: [file(thread)] } }] });
+  await s.say(e);
+  await until(() => s.prompts.length === 1);
+  assert.equal(s.lines()[0].files, 1);
+  assert.equal((await s.grab(e.id)).files.length, 1);
+  await s.end();
+  await s.chat.close();
+  s.db.exec("UPDATE guild_shared SET seen=1");
+  const plain = new GuildChat(s.db, { put: async () => ({}) } as never, { owner: owner.id, bot: self.id, pace: 5, turn: async () => ({}), ended: async () => true,
+    notify: async () => {}, report: () => {} });
+  await plain.receive(event(owner, "private words", { attachments: [file(lobby)] }));
+  await until(() => !s.db.prepare("SELECT 1 FROM guild_shared").get());
+  await plain.close();
 });

@@ -16,23 +16,26 @@ export const sharedTables = `
     message TEXT PRIMARY KEY, guild TEXT NOT NULL, channel TEXT NOT NULL, user TEXT NOT NULL, name TEXT NOT NULL,
     text TEXT NOT NULL, types TEXT NOT NULL, addressed INTEGER NOT NULL, posted INTEGER NOT NULL, seen INTEGER NOT NULL
   );
-  CREATE TABLE IF NOT EXISTS guild_fetches (message TEXT PRIMARY KEY, at INTEGER NOT NULL, result TEXT);
+  CREATE TABLE IF NOT EXISTS guild_fetches (message TEXT PRIMARY KEY, at INTEGER NOT NULL, result TEXT, given INTEGER NOT NULL DEFAULT 0);
 `;
 
 export type Shared = { message: string; guild: string; channel: string; user: string; name: string; text: string; types: string; posted: number };
 export type Fetched = { files?: Received[]; note?: string; unavailable?: string[]; error?: string };
 
-// Only for a message that passed the wake gate, or one that such a message replies to. Returns how many files it has.
-export function noteFiles(db: DatabaseSync, event: GuildEvent, name: string, addressed: boolean, posted: number) {
+// When Discord created something, read from its ID. A message can arrive long after it was sent.
+const created = (id: string) => Number((BigInt(id) >> 22n) + 1420070400000n);
+
+// Only for a message that passed the wake gate, or one that such a message replies to.
+export function noteFiles(db: DatabaseSync, event: GuildEvent, name: string, addressed: boolean) {
   const files = attached(event);
-  if (files.length) db.prepare(`INSERT INTO guild_shared VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(message) DO UPDATE SET seen=excluded.seen`)
+  if (files.length) db.prepare("INSERT OR IGNORE INTO guild_shared VALUES (?,?,?,?,?,?,?,?,?,?)")
     .run(event.id, event.guild_id!, event.channel_id, event.author.id, name, event.content.slice(0, 200).replace(/[\uD800-\uDBFF]$/, ""),
-      JSON.stringify(files.map(file => label(file).type)), Number(addressed), posted, Date.now());
-  return files.length;
+      JSON.stringify(files.map(file => label(file).type)), Number(addressed), created(event.id), Date.now());
 }
 
+// How many files a message someone replies to has. The reply keeps them available for another day.
 export function countFiles(db: DatabaseSync, message: string) {
-  const row = db.prepare("SELECT types FROM guild_shared WHERE message=?").get(message);
+  const row = db.prepare("UPDATE guild_shared SET seen=? WHERE message=? RETURNING types").get(Date.now(), message);
   return row ? JSON.parse(String(row.types)).length as number : 0;
 }
 
@@ -57,28 +60,31 @@ export function findFiles(db: DatabaseSync, message: string, scoped: boolean): S
 }
 
 export function listFiles(db: DatabaseSync) {
-  return (db.prepare(`SELECT file.* ${open}${inTurn} ORDER BY posted DESC`).all(Date.now() - day) as Shared[])
+  return (db.prepare(`SELECT file.* ${open}${inTurn} ORDER BY posted DESC,message DESC`).all(Date.now() - day) as Shared[])
     .filter(file => trusted(db, file)).slice(0, 10)
     .map(({ message, channel, user, name, text, types, posted }) =>
       ({ message, channel, from: { id: user, name }, text, files: JSON.parse(types), posted: new Date(posted).toISOString() }));
 }
 
 // The tool process has no Discord access. It asks the bridge, which looks the message up again.
+// A finished result is always handed over once. Asking again after that retries whatever failed.
 export async function fetchFiles(db: DatabaseSync, files: Pick<Attachments, "usable">, message: string, wait = 45000) {
-  const ready = transaction(db, () => {
+  const look = (first: boolean) => transaction(db, (): Fetched | undefined => {
     const file = findFiles(db, message, true);
     if (typeof file === "string") return { error: file };
-    const last = db.prepare("SELECT result FROM guild_fetches WHERE message=?").get(message);
-    if (last && last.result === null) return; // Already on its way.
-    const old = last && JSON.parse(String(last.result)) as Fetched;
-    if (old?.files?.length && !old.unavailable && old.files.every(f => files.usable(f.token))) return old;
-    db.prepare("INSERT OR REPLACE INTO guild_fetches VALUES (?,?,NULL)").run(message, Date.now());
+    const row = db.prepare("SELECT result,given FROM guild_fetches WHERE message=?").get(message);
+    if (!row && !first) return { error: "The download was cancelled. Try again." };
+    if (row && row.result === null) return; // On its way.
+    const done = row && JSON.parse(String(row.result)) as Fetched;
+    if (done && (!row.given || (!done.error && !done.unavailable)) && (done.files ?? []).every(f => files.usable(f.token))) {
+      db.prepare("UPDATE guild_fetches SET given=1 WHERE message=?").run(message);
+      return done;
+    }
+    db.prepare("INSERT OR REPLACE INTO guild_fetches VALUES (?,?,NULL,0)").run(message, Date.now());
   });
-  if (ready) return ready;
-  for (const end = Date.now() + wait; Date.now() < end; await sleep(200)) {
-    const row = db.prepare("SELECT result FROM guild_fetches WHERE message=?").get(message);
-    if (!row) return { error: "The download was cancelled. Try again if the file is still available." };
-    if (row.result !== null) return JSON.parse(String(row.result)) as Fetched;
+  for (let first = true, end = Date.now() + wait; Date.now() < end; first = false, await sleep(200)) {
+    const got = look(first);
+    if (got) return got;
   }
   return { status: "Still downloading. Call again with the same message." };
 }
