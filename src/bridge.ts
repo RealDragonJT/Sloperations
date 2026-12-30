@@ -7,6 +7,7 @@ import type { Action, Panels } from "./panel.js";
 export type Source = {
   t3: T3;
   panels?: Panels;
+  routed?: boolean;
   // Only enable for sources whose question text may be disclosed to Discord.
   shareQuestions?: boolean;
 };
@@ -41,10 +42,12 @@ export class Bridge {
       let more = false;
       for (const topic of ["thread.needs_input", "thread.input_resolved"] as const) {
         const page = await source.t3.poll(topic, this.ledger.cursor(machine, topic));
-        this.ledger.savePage(machine, topic, page);
+        // Keep the DM readiness probe and event cursors live. Routed questions come
+        // only from complete, filtered thread scans, including the local host.
+        this.ledger.savePage(machine, topic, source.routed ? { ...page, events: [] } : page);
         more ||= page.hasMore;
       }
-      await this.refreshAll(machine, source);
+      if (!source.routed) await this.refreshAll(machine, source);
       // Report a checkpointed gap only once the caller can receive a successful result.
       return { more, truncated: this.ledger.takeGap(machine) };
     });
@@ -65,13 +68,13 @@ export class Bridge {
           (t.requestId === p.requestId || t.requestId.startsWith(prefix)));
         return { ...p, requestId: existing?.requestId ?? prefix + randomUUID() };
       });
-      for (const t of approvals) {
+      for (const t of source.routed ? this.ledger.active(machine) : approvals) {
         if (!events.some(p => p.threadId === t.threadId && p.requestId === t.requestId)) {
           this.ledger.mark(t, "closed");
         }
       }
       this.ledger.savePage(machine, "thread.needs_input", {
-        events, cursor: "snapshot", truncated: false,
+        events, cursor: null, truncated: false,
       });
       await this.refreshAll(machine, source);
     });
@@ -134,6 +137,10 @@ export class Bridge {
     }
     // A lost receipt must never route a changed question to a second destination.
     if (t.panel) throw new Error("Question route or prompt changed");
+    if (source.routed && (!q || source.panels?.inForums())) {
+      // The attention overview already points to T3 for approvals and unsupported questions.
+      return;
+    }
     const preview = q && prompt(t.machine, q);
     const fallback = t.kind === "approval" ? "Review a permission request in T3."
       : "Open T3 to answer a question.";
@@ -161,6 +168,19 @@ export class Bridge {
     return this.respond(reply.messageId, reply.text);
   }
 
+  async forumReply(channel: string, event: Message) {
+    if (event.author.id !== this.owner.userId || event.author.bot || event.webhook_id ||
+        event.channel_id !== channel || event.type !== 19) return false;
+    const id = event.message_reference?.message_id;
+    if (!id) return false;
+    const ticket = this.ledger.lookup(id);
+    if (!ticket?.panel) return false;
+    if (!event.attachments?.length && event.content.trim()) {
+      await this.respond(id, event.content.trim(), { message: id, channel, nonce: ticket.nonce, action: "reply" });
+    }
+    return true;
+  }
+
   interact(action: Action) {
     return this.respond(action.message, "", action);
   }
@@ -185,7 +205,7 @@ export class Bridge {
         return { question: q, link: source.panels!.link(t)! };
       }
       const pick = action?.action.match(/^pick-(\d{1,2})$/);
-      const value = !action ? answer(q, text) : pick ? q.options[Number(pick[1])]?.label
+      const value = !action || action.action === "reply" ? answer(q, text) : pick ? q.options[Number(pick[1])]?.label
         : action.action === "submit" && q.allowCustomAnswer ? action.text?.trim() : null;
       if (!value) return "invalid";
       // Commit the claim before dispatch. A timeout can mean the answer landed.

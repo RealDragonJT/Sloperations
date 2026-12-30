@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, mkdirSync, realpathSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, readFileSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { Client, Events, GatewayIntentBits, Routes } from "discord.js";
 import { Bridge, type Source } from "./bridge.js";
 import { Panels } from "./panel.js";
@@ -9,8 +9,11 @@ import { attached, body, type Discord, type Message } from "./discord.js";
 import { cli, finalReply, localMcp } from "./host.js";
 import { T3 } from "./t3.js";
 import { Turns } from "./turns.js";
-import { publisher } from "./publish.js";
+import { publisher, type Manifest } from "./publish.js";
 import { machines, Router } from "./routing.js";
+import { Forums } from "./forums.js";
+import { ForumDiscord } from "./forum-discord.js";
+import { conversation } from "./forum-source.js";
 import { Fleet } from "./fleet.js";
 import { deliver, enqueue, openStore, policy, resting, withdrawGuilds } from "./continuity.js";
 import { reconcile } from "./handoffs.js";
@@ -60,9 +63,12 @@ async function start() {
   if (guilds && !(steering && process.env.COORDINATOR_TOOLS === "true")) {
     throw new Error("Server chat needs COORDINATOR_TOOLS and COORDINATOR_STEERING");
   }
+  const useForums = process.env.PROJECT_FORUMS === "true";
+  const forumParents = new Set<string>();
+  const forums = new Map<string, Forums>();
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.DirectMessages,
-      ...(guilds ? [GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] : [])],
+      ...(guilds || useForums ? [GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] : [])],
     allowedMentions: { parse: [], repliedUser: false },
     rest: { retries: 0, timeout: 15_000 },
   });
@@ -156,22 +162,34 @@ async function start() {
       m.alias === machine ? t3 : new T3(call, m.environmentId)]));
     recover(apis);
     const target = { guildId: guild, botId, ownerId: userId };
-    const manifest = JSON.parse(readFileSync(join(state, "routes.json"), "utf8"));
+    const manifest: Manifest = JSON.parse(readFileSync(join(state, "routes.json"), "utf8"));
+    for (const route of Object.values(manifest.routes)) if (route.forum) forumParents.add(route.channelId);
     const publish = publisher(client.rest, target, manifest);
     const configured = new Map<string, Source>();
     for (const m of fleet) {
       const local = m.alias === machine;
       const api = apis.get(m.environmentId)!;
+      const scope = m.forums;
+      if (scope && useForums) {
+        const port = scope.port ?? Number(setting("T3_PORT"));
+        const token = readFileSync(scope.tokenFile, "utf8").trim();
+        const board = new ForumDiscord(client.rest, target, manifest);
+        forums.set(m.environmentId, new Forums(join(state, "forums-" + m.environmentId + ".sqlite"),
+          board, m, scope, row => conversation(port, token, m.environmentId, local || !!scope.port, row, scope.userdata),
+          (post, event) => bridge.forumReply(post, event)));
+      }
       configured.set(m.alias, {
+        routed: true,
         t3: api, shareQuestions: local ? shareQuestions : m.shareQuestions === true,
         panels: m.questionChannels && new Panels(client.rest, target, manifest, m, api,
-          local ? setting("T3_PROJECT") : undefined),
+          local ? setting("T3_PROJECT") : undefined, forums.get(m.environmentId)),
       });
     }
     const worker = router = new Router(join(state, "routing.sqlite"), publish,
       JSON.stringify([guild, botId, userId]), (alias, thread) => bridge.questionUrl(alias, thread));
     for (const [alias, source] of configured) sources.set(alias, source);
     const discovery = process.env.DISCOVER_FLEET === "true";
+    if (!discovery) worker.inventory(fleet);
     const channels = discovery ? JSON.parse(readFileSync(join(state, "layout.json"), "utf8")).projects : [];
     const inventory = new Fleet(t3, call, fleet.map(host => ({
       host, api: configured.get(host.alias)!.t3, automatic: false,
@@ -180,7 +198,6 @@ async function start() {
     mkdirSync(inbox, { recursive: true, mode: 0o700 });
     let refreshAt = 0;
     let discoveryHealthy: boolean | undefined;
-    worker.online(machine, fleet.length, basename(realpathSync(".")));
     let healthy: boolean | undefined;
     async function tick() {
       if (discovery && Date.now() >= refreshAt) {
@@ -190,8 +207,9 @@ async function start() {
         refreshAt = Date.now() + (ok ? 300_000 : 60_000);
       }
       const results = await Promise.allSettled([...inventory.members.values()].map(({host, api, automatic}) =>
-        worker.sync(host, api, automatic || host.alias === machine ? undefined : bridge,
-          host.alias === machine ? setting("T3_PROJECT") : undefined)));
+        worker.sync(host, api, automatic ? undefined : bridge,
+          host.alias === machine ? setting("T3_PROJECT") : undefined,
+          forums.has(host.environmentId) ? rows => forums.get(host.environmentId)!.sync(rows) : undefined)));
       let complete = results.every(r => r.status === "fulfilled");
       try { worker.collect(inbox); }
       catch { complete = false; }
@@ -294,6 +312,12 @@ async function start() {
   client.on(Events.Raw, packet => {
     if (packet.t !== "MESSAGE_CREATE") return;
     if (packet.d.guild_id) {
+      // Owner input is consumed in snowflake order from verified REST history, including after reconnects.
+      if (packet.d.guild_id === guild) {
+        const channel = client.channels.cache.get(packet.d.channel_id);
+        if ((channel?.isThread() && forumParents.has(channel.parentId ?? "")) ||
+            [...forums.values()].some(f => f.owns(packet.d.channel_id))) return;
+      }
       void chat?.receive(packet.d).catch(() => log("Server message skipped"));
       return;
     }
@@ -315,6 +339,7 @@ async function start() {
     router?.close();
     await client.destroy();
     await Promise.all([bridge.close(), coordinator.close()]);
+    for (const f of forums.values()) f.close();
   };
   process.once("SIGTERM", () => void stop());
   process.once("SIGINT", () => void stop());

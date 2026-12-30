@@ -2,7 +2,7 @@
 
 A self-hosted Discord bridge for [T3 Code](https://github.com/t3dotgg/t3code). When a coding agent needs a decision, the goal is to answer from the original thread or a Discord DM, whichever is closer.
 
-**Early prototype.** Try the offline simulator or run a private Discord bot on one T3 host. The live adapter listens for owner DMs and can publish status cards for local and linked environments. Server chat is disabled.
+**Early prototype.** Try the offline simulator or run a private Discord bot on one T3 host. The live adapter supports owner DMs, quiet fleet overviews and opt-in [private project forums](docs/forums.md). Social server chat is off by default.
 
 ## Try it offline
 
@@ -22,7 +22,7 @@ Node 22 may print an experimental warning for its built-in SQLite module.
 
 Use a dedicated bot and a dedicated T3 project for the coordinator. The account running the service needs the local `t3` CLI in PATH, a running server with MCP Events support and a signed-in provider. The CLI and MCP formats target the December 2026 nightly builds and may change.
 
-1. Invite the bot to a private server containing the owner. Allow DMs. The client requests only Guilds and Direct Messages intents unless [server chat](#optional-server-chat) is enabled.
+1. Invite the bot to a private server containing the owner. Allow DMs. The client requests only Guilds and Direct Messages intents unless server chat or project forums are enabled.
 2. Put the bot token alone in a restricted file outside the repository. Configure the following environment variables in a private service manager.
 3. Run `pnpm install --frozen-lockfile`, `pnpm build` and `pnpm start`. Keep the state directory across upgrades.
 
@@ -69,7 +69,7 @@ Store a private `layout.json` in `STATE_DIRECTORY`, outside this checkout. Repla
 
 After building, run `pnpm setup:server` with the same private environment as the bot. This previews changes. Review the plan, then run `pnpm setup:server --apply YOUR_SERVER_ID` with the numeric ID copied from Discord. The ID must match both the runtime and the private layout. Setup also checks the logged-in bot, server name and server owner. Run only one setup process at a time.
 
-The command creates private categories and text channels for operations, infrastructure, projects and the coordinator. The owner, bot and server administrators can see them. Existing unrelated channels stay intact. Rerun after a partial failure to add missing resources. Permission drift or ambiguous matches require manual review. It never deletes channels or rewrites their permissions.
+The command creates four private operations and infrastructure text channels and one forum per project plus miscellaneous work. Old text channels and retired feeds keep their history. Rerun after partial setup to add missing resources. Permission drift or ambiguous matches require manual review. Setup never deletes channels or rewrites permissions.
 
 One webhook per event destination can use different sender names. Setup verifies the result and saves channel IDs, webhook IDs and configured names in private `routes.json` without webhook tokens. Setup alone enables no posts.
 
@@ -85,21 +85,16 @@ After setup, create `fleet.json` in the private state directory and restart the 
 ]
 ```
 
-Thread mappings override project mappings. Use provisioned channel slugs. Unmapped runs go to `miscellaneous`. Webhook identities use the configured `codex`, `claude`, `antigravity`, `agent`, `coordinator` or `system` names. Every send and edit rechecks the server owner, private channel permissions, bot-owned webhook and destination. Administrators can see cards, including T3 links and routing labels. Cards omit titles, prompts, answers and agent output. The local coordinator project is excluded.
+Thread mappings override project mappings. An explicit thread mapping opts that top-level thread into routing even if launched by an agent. The local coordinator project and child threads are excluded. See [forum setup and limits](docs/forums.md) before enabling message sync.
 
-- Each scan updates the project and active cards in place. Waiting requests appear in `needs-attention`. Final successes and failures get separate posts. Answer in T3, via DM or on an enabled project card. Linked questions stay generic unless that source opts in to `shareQuestions`. Approval requests always require T3.
-- Machine status changes after three consecutive scan failures and on recovery. The activity log shows routing startup. When the working directory is named with a full Git commit hash, the bridge announces its own revision in `deployments`. External deployment and OS jobs can submit events as described below.
-- Scans run about every 20 seconds. The first scan reads all pages to remember historical outcomes without posting them. Upgrading from a partial baseline requires one full scan too. T3 lists expose the latest run per thread. Rapid successive runs, changes during pagination or archived threads can hide intermediate states. A missing active run is marked inactive without guessing its outcome.
-- T3 checks both the bridge's own session and the environment link before accepting a reply. The CLI-issued MCP session can be capped at `approval-required` even on a full-access link. If T3 refuses the answer, respond in T3. The bridge never retries the answer or forwards it as chat.
-- Keep `routing.sqlite` private and use one worker. It stores snapshots, card payloads and receipts. Failed deliveries retry independently and coalesce to the latest state. A lost webhook receipt can produce a duplicate. After a permissions change, restore the private layout before retrying. Use separate state directories for separate servers.
+- `active-tasks` holds one silent overview with task titles, models, machine and project labels, elapsed time and links. It includes the latest available progress update. Completed work disappears.
+- `needs-attention` tracks current requests, failures that survive another scan and outages after three failed scans. Entries clear on resolution, replacement or recovery. Approvals and secrets stay in T3.
+- Only the infrastructure spool drives deployments and maintenance. Startup, reconnects and routine completions produce no announcements. Old queued run cards are ignored.
+- Keep one worker and retain `routing.sqlite`. Its `hosts` rows still contain the environment ID, label and online status used by external sidebar monitors. Scans run about every 20 seconds. T3 exposes only the latest thread status, so brief intermediate states can be missed.
 
 ## Discover linked environments and projects
 
-With discovery enabled the service checks direct T3 links and paginated project lists every five minutes. Discovered machines have opaque aliases and status reporting only. Removing a link removes that automatic source on the next successful refresh. Explicit fleet entries remain authoritative. Display names and workspace paths are never copied to Discord. The fleet card reports counts. Matching a project title to a configured project slug routes activity there, with unmatched projects going to `miscellaneous`. No channel creation, login, question sharing or additional permissions are inferred from a name match. Add explicit mappings to enable project questions.
-
-If a project match changes during a run, the previous card points to the new channel. A successful inventory that drops a machine marks its outstanding cards inactive. A failed link lookup leaves the previous fleet intact. Reconnecting a retired environment starts with a fresh baseline.
-
-Run cards describe the task category using a fixed vocabulary inferred from the title and show whether work was delegated. This classification can be approximate. It does not include raw titles or summaries generated from the conversation.
+Discovery checks direct T3 links and paginated project lists every five minutes. Automatically discovered machines report availability only. Project titles matching configured slugs route to those forums on explicitly enabled machines. Use explicit project IDs where display names and slugs differ. Discovery grants no access to conversations or questions. A failed link lookup keeps the previous membership.
 
 ## Infrastructure notifications
 
@@ -107,11 +102,11 @@ Trusted local monitors can atomically rename a JSON file into `STATE_DIRECTORY/o
 
 - Deployment kinds are `branch`, `deploying`, `deployed`, `build` and `deployFailed`. Report branch changes separately from verified deployments. Use `build` for a change detected on the running site.
 - Maintenance kinds are `os`, `agents`, `pending`, `reboot`, `backup`, `credential`, `failure` and `recovery`.
-- Supply a public-safe target label (letters, digits and hyphens, up to 60 characters). Optional fields are a lowercase hex revision (7–64 characters) and a nonnegative package count. Do not include logs, credentials or private paths. Collectors, schedules and credential storage are host-specific.
+- Supply a public-safe target (letters, digits and hyphens, up to 60 characters). Optional fields include a lowercase hex revision (7–64 characters), nonnegative package count, and short public-safe `change` and `verification` labels (up to 140 characters each). Keep logs, credentials and paths out of events.
 
 ## Optional private coordinator tools
 
-These tools give a trusted, dedicated coordinator project a private notebook, handoff records and a durable owner DM queue. They are off by default. The bridge never mirrors arbitrary T3 output to Discord. The model chooses when to recall or save a note, record a handoff, or request delivery. No background model loop is required.
+These optional tools give a dedicated coordinator project a private notebook, handoff records and a durable owner DM queue. The coordinator project is excluded from routing. The model chooses when to recall or save a note, record a handoff, or request delivery.
 
 1. Use a dedicated state directory, OS account and T3 project. Every session allowed to use this project's tools can read private notes and queue messages to the configured owner. Project configuration alone cannot isolate other processes with the same filesystem access. Protect the database and its backups like your DM history.
 2. Set `COORDINATOR_TOOLS=true` on the bridge and restart it first. This initializes `conversation.sqlite` and binds the profile to the project, owner, DM and bot. Use a fresh directory if any identity changes. Leave only one bridge worker running.
@@ -275,7 +270,7 @@ After a 90-second callback window following a verified terminal timestamp, the b
 
 Grant the bot Send Messages in the destination and use the Discord gateway for interactions. Leave the application's HTTP interactions endpoint unset. Add `"questionChannels": ["example"]` to a fleet entry that maps a project or thread to `example`. Enable question sharing on that source (`SHARE_QUESTIONS=true` locally or `"shareQuestions": true` for a link). Restart the service. Only allow channels where the entire prompt and choices may be visible to server administrators. No automatic redaction is applied.
 
-The bot posts supported questions directly in mapped channels. Short choices use buttons, longer lists use a select menu, and allowed free text opens a modal. Unmapped and unsupported prompts follow the existing DM policy. A discussion starts a private conversation with the configured coordinator, including the question and choices. Only use it with trusted projects. Return to the card to confirm a decision. Ordinary chat never supplies an implicit answer.
+Short choices use buttons, longer lists use a select menu, and allowed free text opens a modal. In a mapped forum post the owner can also reply directly to a question. Unsupported forms remain in T3. Forum controls omit coordinator discussion. Legacy text panels still support private DM discussions.
 
 Only the configured owner can use a question card. The bridge checks server, channel, message, request and prompt before submitting. Resolving the question in either place removes the controls and clears the prompt. Discord may retain message history. General server chat is ignored.
 
@@ -283,7 +278,7 @@ For higher-access threads, authorize a dedicated T3 MCP client at the required a
 
 ## How it works
 
-1. [The T3 adapter](src/t3.ts) polls local `thread.needs_input` and `thread.input_resolved` events, including child threads. Optional fleet scans use `t3_thread_list` and discover linked questions through `t3_pending_request`.
+1. [The T3 adapter](src/t3.ts) polls local events for readiness and DM-only mode. Routed sources use complete thread scans and reconcile visible questions via `t3_pending_request`.
 2. [The SQLite ledger](src/ledger.ts) commits each page and its cursor together. It identifies a request by machine alias, thread ID and request ID. Resolved entries suppress stale events after a restart.
 3. [The Discord adapter](src/discord.ts) prepares a DM with mentions and link previews disabled. Only a direct reply from the configured owner in that DM channel can be an answer.
 4. [The bridge](src/bridge.ts) rechecks the exact pending request and prompt before submitting. If the outcome is uncertain, it defers to T3. It never sends the reply as a new thread message.
@@ -292,7 +287,7 @@ For higher-access threads, authorize a dedicated T3 MCP client at the required a
 
 ## Privacy and limits
 
-- Notifications are generic by default. The demo opts into sharing synthetic questions. Enabling `shareQuestions` permits the entire text and choices of supported questions from that source to reach Discord. There is no automatic secret detection. Keep sensitive sources generic.
+- Routed overviews disclose titles. Forum mirroring discloses conversation text and may copy files. Enabling `shareQuestions` permits the entire text and choices of supported questions from that source to reach Discord. Never rely on automatic redaction.
 - Permission approvals always stay in T3. Complex forms, oversized questions and changed prompts also require the original thread. The bridge supports single text questions and simple numbered choices.
 - Keep instance configuration, personalities, credentials and databases outside the checkout. The ledger retains routing IDs, cursors, delivery state and prompt fingerprints. Treat it as private even though it omits raw questions and answers.
 - Use one worker per database and a stable alias per T3 connection. The first poll starts from now. If history was truncated, the ledger keeps the warning across failures and restarts until the next successful sync for that machine. The caller must handle `truncated: true` on that result. Pending checks can reconcile known questions, but cannot discover every missed event.

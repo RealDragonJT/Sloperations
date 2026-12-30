@@ -20,8 +20,10 @@ const kinds = {
 
 export function operation(value: unknown): { channel: string; notice: Notice } {
   if (!value || typeof value !== "object") throw new Error("Invalid event");
-  const { kind, target, revision, count } = value as Record<string, unknown>;
-  if (typeof kind !== "string" || !Object.hasOwn(kinds, kind) ||
+  const { kind, target, revision, count, change, verification } = value as Record<string, unknown>;
+  if ([change, verification].some(s => s !== undefined &&
+      (typeof s !== "string" || !/^[A-Za-z0-9][A-Za-z0-9 .,_()+-]{0,139}$/.test(s))) ||
+      typeof kind !== "string" || !Object.hasOwn(kinds, kind) ||
       typeof target !== "string" || !/^[a-z0-9][a-z0-9-]{0,59}$/i.test(target) ||
       (revision !== undefined && (typeof revision !== "string" || !/^[0-9a-f]{7,64}$/.test(revision))) ||
       (count !== undefined && (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0))) {
@@ -33,7 +35,7 @@ export function operation(value: unknown): { channel: string; notice: Notice } {
     channel: deployment ? "deployments" : "maintenance",
     notice: { identity: "system", title: kinds[kind as keyof typeof kinds],
       description: [target, revision && (kind === "build" ? "Build " : "Revision ") + revision.slice(0, 8),
-        count !== undefined && count + " packages"].filter(Boolean).join(" · "),
+        count !== undefined && count + " packages", change, verification && "Checked · " + verification].filter(Boolean).join(" · "),
       color: failure ? 0xf16969 : kind === "branch" || kind === "pending" || kind === "deploying" ? 0xf5bd58 : 0x38bd91 },
   };
 }

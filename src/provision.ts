@@ -15,6 +15,7 @@ export type Layout = {
   coordinator: string;
   projects: string[];
   identities: Record<string, string>;
+  avatars?: Record<string, string>;
 };
 export type API = {
   get(route: `/${string}`): Promise<unknown>;
@@ -49,15 +50,15 @@ function sections(layout: Layout) {
   check(layout.identities && typeof layout.identities === "object" && !Array.isArray(layout.identities) &&
     Object.values(layout.identities).every(v => typeof v === "string" && v.trim() && v.length <= 80),
     "Invalid webhook display names.");
+  check(layout.avatars === undefined || (layout.avatars && typeof layout.avatars === "object" &&
+    !Array.isArray(layout.avatars) && Object.values(layout.avatars).every(v => typeof v === "string" &&
+      URL.canParse(v) && new URL(v).protocol === "https:")), "Invalid webhook avatars.");
   const groups = [
     { name: "📋 OPERATIONS", channels: {
       "needs-attention": "Questions and decisions waiting for the owner.",
       "active-tasks": "Work in progress across connected machines.",
-      "completed": "Finished tasks and verification results.",
-      "failures": "Failed jobs, blockers and recovery notes.",
     } },
     { name: "🖥️ INFRASTRUCTURE", channels: {
-      "machine-status": "Machine availability and connection changes.",
       "deployments": "Deployment targets, revisions and verification.",
       "maintenance": "Updates, planned restarts and maintenance results.",
     } },
@@ -65,15 +66,10 @@ function sections(layout: Layout) {
       ...layout.projects.map(slug => [slug, "Tasks, decisions and updates for " + slug + "."]),
       ["miscellaneous", "Work without a dedicated project channel."],
     ]) },
-    { name: "💫 " + layout.coordinator.toUpperCase(), channels: {
-      [layout.coordinator.toLowerCase() + "-chat"]: "Private coordinator conversations. Use DMs for live instructions.",
-      "suggestions": "Ideas for the owner to consider.",
-      "memory-management": "Review preferences and corrections. Keep credentials out of chat.",
-      "activity-log": "Coordinator activity and routing decisions.",
-    } },
   ];
   const keys = groups.flatMap(group => Object.keys(group.channels));
-  check(keys.length === 12 + layout.projects.length && new Set(keys).size === keys.length,
+  check(!keys.some(k => ["completed", "failures", "machine-status", "activity-log", "memory-management",
+    "suggestions", layout.coordinator.toLowerCase() + "-chat"].includes(k)) && keys.length === 5 + layout.projects.length && new Set(keys).size === keys.length,
     "Duplicate or reserved channel name.");
   return groups;
 }
@@ -85,9 +81,9 @@ function privateOverwrites(target: Target): Overwrite[] {
   ];
 }
 
-export function verifyChannel(ch: Channel, target: Target, name: string, parent: string | null) {
+export function verifyChannel(ch: Channel, target: Target, name: string, parent: string | null, forum = false) {
   check(validId(ch.id) && ch.guild_id === target.guildId && ch.name === name &&
-    ch.type === (parent === null ? 4 : 0) && (ch.parent_id ?? null) === parent,
+    ch.type === (forum ? 15 : parent === null ? 4 : 0) && (ch.parent_id ?? null) === parent,
     "Channel identity mismatch.");
   const rules = ch.permission_overwrites;
   check(rules?.length === 2 && privateOverwrites(target).every(expected => rules.some(rule =>
@@ -129,52 +125,54 @@ export async function provision(api: API, target: Target, layout: Layout, args: 
     const category = unique(channels.filter(c => c.type === 4 && c.name === group.name));
     if (category) verifyChannel(category, target, group.name, null);
     const children = Object.entries<string>(group.channels).map(([name, topic]) => {
-      const channel = category && unique(channels.filter(c => c.parent_id === category.id && c.name === name));
-      if (channel) verifyChannel(channel, target, name, category!.id);
-      const wantsHook = group !== groups.at(-1) || name === "activity-log";
-      const hook = channel && wantsHook
+      const forum = group === groups.at(-1);
+      // Keep old text channels and their history intact alongside the new forums.
+      const channel = category && unique(channels.filter(c => c.parent_id === category.id && c.name === name &&
+        (!forum || c.type !== 0)));
+      if (channel) verifyChannel(channel, target, name, category!.id, forum);
+      const hook = channel
         ? unique(hooks.filter(h => h.channel_id === channel.id && h.name === "Sloperations")) : undefined;
       if (hook) verifyHook(hook, target, channel!.id);
-      return { name, topic, channel, wantsHook, hook };
+      return { name, topic, channel, hook, forum };
     });
     return { name: group.name, category, children };
   });
 
   const changes: string[] = [];
-  const routes: Record<string, { channelId: string; webhookId?: string }> = Object.create(null);
-  async function create(name: string, parent: string | null, topic?: string) {
+  const routes: Record<string, { channelId: string; webhookId?: string; forum?: boolean }> = Object.create(null);
+  async function create(name: string, parent: string | null, topic?: string, forum = false) {
     changes.push((parent === null ? "category " : "channel ") + name);
     if (!apply) return undefined;
     const channel = await api.post(Routes.guildChannels(guildId), {
-      name, type: parent === null ? 4 : 0, permission_overwrites: privateOverwrites(target),
+      name, type: forum ? 15 : parent === null ? 4 : 0, permission_overwrites: privateOverwrites(target),
       ...(parent === null ? {} : { parent_id: parent, topic }),
     }) as Channel;
-    verifyChannel(channel, target, name, parent);
+    verifyChannel(channel, target, name, parent, forum);
     return channel;
   }
 
   for (const section of plan) {
     const category = section.category ?? await create(section.name, null);
     for (const child of section.children) {
-      const channel = child.channel ?? await create(child.name, category?.id ?? "preview", child.topic);
+      const channel = child.channel ?? await create(child.name, category?.id ?? "preview", child.topic, child.forum);
       let hook = child.hook;
-      if (child.wantsHook && !hook) {
+      if (!hook) {
         changes.push("webhook #" + child.name);
         if (apply && channel) {
           // The webhook endpoint has no guild parameter. Verify the target immediately before writing.
           const fresh = await api.get(Routes.channel(channel.id)) as Channel;
           check(fresh.id === channel.id && category, "Channel changed during setup.");
-          verifyChannel(fresh, target, child.name, category.id);
+          verifyChannel(fresh, target, child.name, category.id, child.forum);
           hook = await api.post(Routes.channelWebhooks(channel.id), { name: "Sloperations" }) as Hook;
           verifyHook(hook, target, channel.id);
         }
       }
-      if (channel) routes[child.name] = { channelId: channel.id, webhookId: hook?.id };
+      if (channel) routes[child.name] = { channelId: channel.id, webhookId: hook?.id, forum: child.forum };
     }
   }
   if (layout.nickname && member.nick !== layout.nickname) {
     changes.push("bot server nickname");
     if (apply) await api.patch(Routes.guildMember(guildId), { nick: layout.nickname });
   }
-  return { changes, manifest: { guildId, botId, ownerId, routes, identities: layout.identities } };
+  return { changes, manifest: { guildId, botId, ownerId, routes, identities: layout.identities, avatars: layout.avatars } };
 }
