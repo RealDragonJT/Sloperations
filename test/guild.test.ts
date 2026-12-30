@@ -612,3 +612,39 @@ test("a cancelled last attempt leaves a new request for the same message alone",
   await until(() => !s.posted.has(id));
   assert.deepEqual(s.reports, []);
 });
+
+test("a dropdown click during a busy turn wakes the same room with the verified actor once", async t => {
+  const { select } = await import("../src/choices.js");
+  const s = setup(t);
+  await s.on();
+  const question = mention("Pick something");
+  await s.chat.receive(question);
+  await until(() => !!s.runs.length);
+  assert.equal(queuePost(s.db, question.id, "reply", "Which colour?", {
+    choice: { mode: "dropdown", options: ["blue", "green"] },
+  }).status, "queued");
+  await until(() => !!s.posted.size);
+  const message = [...s.posted.keys()][0]!;
+  const [menu] = (s.calls[0]!.body as unknown as { components: { components: { custom_id: string; type: number }[] }[] }).components[0]!.components;
+  assert.equal(menu!.type, 3);
+  const click = { user: { ...guest, bot: false }, guildId: server, channelId: lobby, id: "interaction",
+    message: { id: message, author: self }, values: ["1"], customId: menu!.custom_id };
+  assert.equal(select(s.db, { ...click, channelId: dm }), undefined);
+  assert.equal(select(s.db, { ...click, guildId: "another" }), undefined);
+  assert.equal(select(s.db, { ...click, values: ["2"] }), undefined);
+  setAccess(s.db, server, guest.id, "wake", false);
+  assert.equal(select(s.db, click), undefined);
+  setAccess(s.db, server, guest.id, "wake", true);
+  const answer = select(s.db, click)!;
+  assert.equal(select(s.db, click), undefined);
+  await s.chat.receive(answer);
+  s.finish(s.runs[0]!, "");
+  await until(() => s.runs.length === 2);
+  const line = s.seen(s.runs[1]!).messages[0];
+  assert.equal(line.id, message);
+  assert.equal(line.from.id, guest.id);
+  assert.equal(line.from.kind, "person");
+  assert.match(line.text, /No permissions.*green.*Which colour/);
+  assert.equal(queuePost(s.db, message, "reply", "Great").status, "queued");
+  s.finish(s.runs[1]!, "");
+});

@@ -1,7 +1,9 @@
+import { choice } from "./choices.js";
+import { sensitive } from "./media.js";
 import type { DatabaseSync } from "node:sqlite";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { enqueue, settings } from "./continuity.js";
+import { direct, directId, receipt, enqueue, settings } from "./continuity.js";
 import { queuePost, recentPosts, turnKey } from "./guild.js";
 import { recordTask } from "./handoffs.js";
 import { closeRequest, listRequests, openRequest } from "./requests.js";
@@ -19,6 +21,26 @@ const result = (data: unknown) => ({ content: [{ type: "text" as const, text: JS
 
 export function companion(db: DatabaseSync, files?: Attachments) {
   const server = new McpServer({ name: "sloperations", version: "1.0.0" });
+  server.registerTool("send_message", {
+    description: "Send now to the authenticated owner during their DM turn. Use the latest DM turn and a new stable id for each message. Continue working or send more. After success finish silently. Text is also the caption or question. Choices are conversation only. " +
+      (files ? "Stage owner-requested files by basename in " + files.folder + ". " + limits : ""),
+    inputSchema: { turn: z.string().uuid(), id: key, text: z.string().trim().min(1).max(2000),
+      choice: choice.optional(), files: z.array(z.string().min(1)).min(1).optional() },
+  }, async args => {
+    if (sensitive(args.text) || (args.files && !files)) return result({ status: "refused" });
+    let draft: Awaited<ReturnType<Attachments["prepare"]>> | undefined;
+    try {
+      const prior = directId(db, args.turn, args.id);
+      if (!prior) return result({ status: "refused" });
+      if (db.prepare("SELECT 1 FROM dm_replies WHERE id=?").get(prior))
+        return result({ status: await receipt(db, prior) });
+      if (args.files) draft = await files!.prepare(args.files, args.text);
+      const id = direct(db, args.turn, args.id, args.text, args.choice, draft?.attach);
+      return result({ status: id ? await receipt(db, id) : "refused" });
+    } catch (error) {
+      return result({ status: "failed", reason: error instanceof IntakeError ? error.message : "Check the message or staged files." });
+    } finally { draft?.discard(); }
+  });
   if (files) {
     const failure = (e: unknown, fallback: string) =>
       ({ ...result({ error: e instanceof IntakeError ? e.message : fallback }), isError: true });
@@ -82,16 +104,16 @@ export function companion(db: DatabaseSync, files?: Attachments) {
         (files ? " files posts images (PNG, JPEG, WebP)" + (files.video ? " or audio (MP3, M4A, WAV, FLAC, Ogg)" : "") + " you made for this chat, staged by simple basename in " +
           files.postFolder + ". Names are visible. At most 10 files and 25 MB in total. " + (files.video ? "Audio is posted as MP3. " : "") +
           "Never stage originals someone sent, or anything from an owner DM or private work." : ""),
-      inputSchema: { message, text: z.string().trim().max(2000).default(""), request: requestId.optional(),
+      inputSchema: { message, choice: choice.optional(), text: z.string().trim().max(2000).default(""), request: requestId.optional(),
         ...(files ? { files: z.array(z.string().min(1)).min(1).max(10).optional() } : {}) },
     }, async args => {
       const { message, text, request } = args, names = "files" in args ? args.files as string[] | undefined : undefined;
-      if (!names || !files) return result(text ? queuePost(db, message, "reply", text, { request }) : { status: "refused", reason: "Add text or a file." });
+      if (!names || !files) return result(text ? queuePost(db, message, "reply", text, { request, choice: args.choice }) : { status: "refused", reason: "Add text or a file." });
       const turn = turnKey(db);
       let draft: Awaited<ReturnType<Attachments["prepare"]>> | undefined;
       try {
         draft = await files.prepare(names, text, true);
-        return result(queuePost(db, message, "reply", text, { request, files: { ...draft, turn } }));
+        return result(queuePost(db, message, "reply", text, { request, choice: args.choice, files: { ...draft, turn } }));
       } catch (e) {
         return result({ status: "refused", reason: e instanceof IntakeError ? e.message
           : "Could not use those files. Check staging, type, metadata and secrets." });
@@ -163,9 +185,9 @@ export function companion(db: DatabaseSync, files?: Attachments) {
     inputSchema: { key },
   }, args => result({ removed: db.prepare("DELETE FROM memories WHERE key=?").run(args.key).changes }));
   server.registerTool("task_record", {
-    description: "Register an open handoff by stable id, exact thread link and runId. For multi-run, PR or deployment work set deferRecovery=true. Keep id and target, pass previousRunId and runId for a confirmed continuation. Finish deferred work via notify_owner with final. notify=false means permanent silence. Check tracked=true. Other records are manual.",
+    description: "Register an open handoff by stable id, exact thread link and runId. For multi-run, PR or deployment work set deferRecovery=true. Keep id and target, pass previousRunId and runId for a confirmed continuation. Finish deferred work via notify_owner with final. notify=false means permanent silence. Set owned=true only on registration of a new coordinator-owned worker for automatic settling after success. Check tracked=true. Failed and interrupted runs are recovered even when deferred.",
     inputSchema: { id: key, target: z.string().trim().min(1).max(1024), summary: note, state,
-      runId: key.optional(), notify: z.boolean().optional(), deferRecovery: z.boolean().optional(),
+      owned: z.boolean().optional(), runId: key.optional(), notify: z.boolean().optional(), deferRecovery: z.boolean().optional(),
       previousRunId: key.optional() },
   }, args => result(recordTask(db, args)));
   server.registerTool("tracked_tasks", {
@@ -174,7 +196,7 @@ export function companion(db: DatabaseSync, files?: Attachments) {
   }, args => {
     const filter = args.id ? "id=?" : args.state ? "state=?" : "state IN ('queued','active','blocked')";
     const value = args.id ?? args.state;
-    return result(db.prepare(`SELECT assignments.*,runId,environmentId,threadId,notify,outcome,
+    return result(db.prepare(`SELECT assignments.*,runId,environmentId,threadId,notify,outcome,(SELECT reason FROM recovery_notes WHERE id=assignments.id) AS reason,
       EXISTS(SELECT 1 FROM deferred_runs WHERE id=assignments.id) AS deferRecovery
       FROM assignments LEFT JOIN handoffs USING(id) WHERE ${filter} ORDER BY updated DESC,id LIMIT 10 OFFSET ?`)
       .all(...(value ? [value] : []), args.offset));

@@ -921,3 +921,33 @@ test("quiet hours between batches pause only the unsent files and resume across 
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM media.files WHERE job=?").get(id)?.n, 0);
   } finally { resumed.close(); }
 });
+
+test("send_message uses the private upload path and the same receipt on an MCP retry", async t => {
+  const { db, files, connect, call } = setup(t);
+  await connect();
+  const turn = "a71f4d6d-7380-43c7-9b94-d43596bcd1ff";
+  const args = { turn, id: "image", files: ["chart.png"], text: "The chart" };
+  const png = await image();
+  writeFileSync(join(files.folder, "chart.png"), png);
+  assert.equal((await call("send_message", args)).status, "refused");
+  db.prepare("INSERT INTO dm_inputs VALUES (?)").run(turn);
+  db.exec("INSERT INTO guild_turn VALUES (1,'guild','channel',1,NULL)");
+  assert.equal((await call("send_message", args)).status, "refused");
+  db.exec("DELETE FROM guild_turn");
+  const sent = call("send_message", args);
+  for (let n = 0; n < 200 && !db.prepare("SELECT 1 FROM dm_replies").get(); n++)
+    await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(db.prepare("SELECT 1 FROM dm_replies").get());
+  let count = 0;
+  await deliver(db, { async send(destination, payload, uploads) {
+    count++;
+    assert.equal(destination, channel);
+    assert.equal(payload.content, "The chart");
+    assert.deepEqual(uploads![0]!.data, png);
+    return { id: "discord", content: payload.content };
+  }, async edit() { assert.fail(); } }, Date.now, undefined, files);
+  assert.equal((await sent).status, "delivered");
+  rmSync(join(files.folder, "chart.png"));
+  assert.equal((await call("send_message", args)).status, "delivered");
+  assert.equal(count, 1);
+});

@@ -4,6 +4,8 @@ export type TurnApi = Pick<T3, "queueDM" | "steerDM" | "progress" | "waitRun">;
 type Clock = { pace?: number; missing?: number };
 type Entry = Sent & {
   alone: boolean;
+  answered?: () => Promise<boolean>;
+  covered: Entry[];
   queued: string; // Its original run. T3 cancels this when the message is steered.
   cancelled: boolean;
   steered: boolean; // Accepted, but not in any run right now.
@@ -56,13 +58,14 @@ export class Turns {
 
   // Queue first, so losing any later race leaves the message as its own turn.
   // Rejects with ResponseDenied only when T3 certainly did not take it.
-  async submit(thread: string, id: string, prompt: string, alone: boolean, send: Entry["send"], live?: () => boolean) {
+  async submit(thread: string, id: string, prompt: string, alone: boolean, send: Entry["send"], live?: () => boolean,
+               answered?: Entry["answered"]) {
     const sent = await this.queue(thread, id, prompt, live);
     this.queued.add(sent.runId);
     if (this.queued.size > 100) this.queued.delete(this.queued.values().next().value!);
     let entry!: Entry;
     const done = new Promise<void>((resolve, reject) => {
-      entry = { ...sent, queued: sent.runId, alone, cancelled: false, steered: false, send, resolve, reject };
+      entry = { ...sent, answered, covered: [], queued: sent.runId, alone, cancelled: false, steered: false, send, resolve, reject };
     });
     done.catch(() => {});
     this.waiting.push(entry);
@@ -90,6 +93,7 @@ export class Turns {
       const head = this.waiting.shift()!;
       try { await this.follow(thread, head); head.resolve(); }
       catch (error) { head.reject(error); }
+      finally { for (const entry of head.covered) entry.resolve(); }
     }
     if (this.waiting.length) this.report("Owner DM replies left in T3 at shutdown: " + this.waiting.length);
     for (const entry of this.waiting.splice(0)) entry.resolve();
@@ -163,10 +167,18 @@ export class Turns {
       }
       await this.absorb(thread, head, runs, wait.status);
       if (wait.status !== "completed") throw new Error("No coordinator reply");
+      // Only the newest DM the coordinator actually read can opt out of
+      // the automatic reply. A queued or unread steer owns a separate turn.
+      const latest = head.covered.at(-1) ?? head;
+      if (await latest.answered?.()) {
+        this.deliveredAt = Date.now();
+        return;
+      }
       const result = await this.settle(thread, head, run);
+      if (await latest.answered?.()) return;
       const text = await this.retry(() => this.reply(thread, result));
       if (!text.trim()) throw new Error("No coordinator reply");
-      await head.send(text);
+      await latest.send(text);
       this.deliveredAt = Date.now();
       return;
     }
@@ -180,7 +192,7 @@ export class Turns {
     for (const entry of [...this.waiting]) {
       const item = this.locate(entry, page);
       if (item && runs.has(item.runId)) {
-        if (item.read) this.cover(entry);
+        if (item.read) this.cover(head, entry);
         continue;
       }
       if (entry.alone || entry.steered || item) return;
@@ -189,10 +201,10 @@ export class Turns {
     }
   }
 
-  private cover(entry: Entry, error?: Error) {
+  private cover(head: Entry, entry: Entry, error?: Error) {
     this.waiting.splice(this.waiting.indexOf(entry), 1);
     if (error) entry.reject(error);
-    else entry.resolve();
+    else head.covered.push(entry);
   }
 
   // After the run ends, only messages it actually read share its reply.
@@ -205,13 +217,13 @@ export class Turns {
         const item = this.locate(entry, page);
         if (!item || !runs.has(item.runId)) continue;
         // Stopping a run drops its unread steers. Any other ending moves them.
-        if (item.read || status === "interrupted") this.cover(entry);
+        if (item.read || status === "interrupted") this.cover(head, entry);
         else moving.push(entry);
       }
       if (!moving.length || this.stopping) return;
       if (Date.now() - start > this.missing) {
         // Report these without holding back the reply that did finish.
-        for (const entry of moving) this.cover(entry, new Error("Owner DM not confirmed"));
+        for (const entry of moving) this.cover(head, entry, new Error("Owner DM not confirmed"));
         return;
       }
       await this.sleep(this.pace);

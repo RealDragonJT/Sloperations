@@ -1,3 +1,4 @@
+import { select } from "./choices.js";
 import { existsSync, readFileSync, mkdirSync, realpathSync } from "node:fs";
 import { basename, join } from "node:path";
 import { Client, Events, GatewayIntentBits, Routes } from "discord.js";
@@ -100,7 +101,7 @@ async function start() {
   const coordinator = new Coordinator(file, {
     attachments,
     report: log,
-    compact: !!store,
+    compact: !!store, direct: !!store,
     eventsReady: () => initialized,
     turns: steering ? new Turns(t3, finalReply(cli), log) : undefined,
     ...owner, project, provider: setting("T3_PROVIDER"), model: setting("T3_MODEL"),
@@ -129,9 +130,10 @@ async function start() {
   let nextCleanup = 0;
   function drain() {
     if (!store || stopping) return;
-    if (attachments && Date.now() >= nextCleanup) {
+    if (Date.now() >= nextCleanup) {
       nextCleanup = Date.now() + 300000;
-      try { attachments.clean(); } catch { log("Private attachment cleanup failed"); }
+      store.prepare("DELETE FROM chat_choices WHERE created<=?").run(Date.now() - 86400000);
+      try { attachments?.clean(); } catch { log("Private attachment cleanup failed"); }
     }
     // A server turn can outlast the bridge that started it. Without server chat, nothing else ends its limits.
     const thread = !chat && store.prepare("SELECT 1 FROM guild_turn").get() ? coordinator.threadId() : undefined;
@@ -139,7 +141,7 @@ async function start() {
     delivery = deliver(store, discord, Date.now, probe, attachments)
       .catch(() => log("Coordinator DM delivery pending"))
       .finally(() => {
-        if (!stopping) deliveryTimer = setTimeout(drain, 5000);
+        if (!stopping) deliveryTimer = setTimeout(drain, store.prepare("SELECT 1 FROM dm_inputs").get() ? 350 : 1000);
       });
   }
   let timer: NodeJS.Timeout;
@@ -282,6 +284,26 @@ async function start() {
     if (stopping) return;
     if (event.isChatInputCommand()) {
       void onCommand(event, { db: store, chat, owner: userId, bot: botId }).catch(() => log("Server command failed"));
+      return;
+    }
+    if ((event.isButton() || event.isStringSelectMenu()) && event.customId.startsWith("chat:")) {
+      void (async () => {
+        const answer = store && (!event.guildId || chat) && initialized && select(store, event);
+        if (!answer) {
+          await event.reply({ content: "This choice is unavailable or already answered.", flags: 64 });
+          return;
+        }
+        await event.deferUpdate().catch(() => {});
+        void event.editReply({ components: [] }).catch(() => {});
+        if (answer.guild_id) await chat!.receive(answer);
+        else {
+          noteDM(store!, owner, answer);
+          await coordinator.receive(answer, send, "", true);
+        }
+      })().catch(() => {
+        log("Could not confirm conversation choice");
+        void event.followUp({ content: "I couldn't confirm that choice. Check the conversation.", flags: 64 }).catch(() => {});
+      });
       return;
     }
     if (requests?.handles(event)) {

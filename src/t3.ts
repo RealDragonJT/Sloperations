@@ -90,7 +90,10 @@ export class T3 {
     } });
   }
 
-  async runOutcome(threadId: string, runId: string, environmentId: string) {
+  async runOutcome(threadId: string, runId: string, environmentId: string): Promise<{
+    status: "completed" | "failed" | "interrupted" | "cancelled" | "rolled_back";
+    ended: number; reason?: string; project?: string;
+  } | undefined> {
     if (this.environmentId && this.environmentId !== environmentId) throw new Error("Unexpected source");
     const data = await this.tool("t3_thread_read", { threadId, ...metadataOnly });
     if (!record(data) || !record(data.thread) || data.thread.threadId !== threadId ||
@@ -102,7 +105,23 @@ export class T3 {
     if (t.link != null && (!nonempty(t.link) || (t.link !== expected && !t.link.endsWith("](" + expected + ")")))) {
       throw new Error("Unexpected thread link");
     }
-    if (t.movedTo || t.pendingRequestCount !== 0 || t.blockedOnThreadWait || t.activeRunId != null ||
+    if (t.movedTo) return;
+    const found = data.recentRuns.filter(record).filter(r => r.runId === runId);
+    if (found.length !== 1) return;
+    const run = found[0]!;
+    const { status, completedAt } = run;
+    if (!nonempty(completedAt) || !Number.isFinite(Date.parse(completedAt))) return;
+    const ended = Date.parse(completedAt);
+    // New activity can delay a success report but cannot undo an exact failure.
+    // Keep arbitrary provider output, paths and credentials out of Discord.
+    if (status === "failed" || status === "interrupted") {
+      const early = !run.executedModel && nonempty(run.requestedAt) && ended - Date.parse(run.requestedAt) <= 30000;
+      const reason = status === "interrupted" ? "Work stopped before completion. Check the last step before resuming."
+        : early ? "The run failed before model execution was confirmed. Check provider access and quota or switch providers."
+        : "Check the failed step in T3 before retrying.";
+      return { status, ended, reason } as const;
+    }
+    if (t.pendingRequestCount !== 0 || t.blockedOnThreadWait || t.activeRunId != null ||
         (t.pullRequests != null && (!Array.isArray(t.pullRequests) ||
           t.pullRequests.some(pr => !record(pr) || pr.watching || pr.watchStartedAt != null))) ||
         (t.pendingBackgroundTasks != null && (!Array.isArray(t.pendingBackgroundTasks) ||
@@ -110,14 +129,24 @@ export class T3 {
     const busy = (status: unknown) => typeof status === "string" &&
       ["preparing", "queued", "starting", "running", "waiting"].includes(status);
     if (busy(t.status) || data.recentRuns.some(r => !record(r) || busy(r.status))) return;
-    const found = data.recentRuns.filter(record).filter(r => r.runId === runId);
-    if (found.length !== 1) return;
-    const { status, completedAt } = found[0]!;
-    if (!nonempty(completedAt) || !Number.isFinite(Date.parse(completedAt))) return;
-    if (status === "completed" || status === "failed" || status === "cancelled" ||
-        status === "interrupted" || status === "rolled_back") {
-      return { status, ended: Date.parse(completedAt) } as const;
+    if (status === "completed" || status === "cancelled" || status === "rolled_back") {
+      const owned = t.latestRunId === runId && t.createdBy === "agent" && t.creationSource === "mcp" &&
+        t.status === "completed" && t.archived === false && t.settled === false && !t.snoozed &&
+        !t.linkedPullRequest && nonempty(t.projectId);
+      return { status, ended, reason: undefined, project: owned ? String(t.projectId) : undefined } as const;
     }
+  }
+
+  async settleOwned(threadId: string, runId: string, environmentId: string) {
+    const current = await this.runOutcome(threadId, runId, environmentId);
+    if (current?.status !== "completed" || !current.project) return false;
+    const schedules = await this.tool("list_scheduled_tasks", { projectId: current.project });
+    if (!record(schedules) || !Array.isArray(schedules.tasks) ||
+        schedules.tasks.some(task => !record(task) || task.boundThreadId === threadId)) return false;
+    const latest = await this.runOutcome(threadId, runId, environmentId);
+    if (latest?.status !== "completed" || latest.project !== current.project) return false;
+    await this.tool("t3_thread_organize", { threadId, action: "settle" });
+    return true;
   }
 
   // Nothing running, queued or waiting for an answer.

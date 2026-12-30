@@ -280,3 +280,62 @@ test("the local transport requests run metadata only and never uses the answer c
   await assert.rejects(call("tools/call", { name: "t3_thread_read", arguments: { threadId: "worker" } }));
   assert.equal((await new T3(call, "remote").runOutcome("mcp:worker", run, "remote"))?.status, "completed");
 });
+
+test("a deferred worker can fail before calling back, even if a newer run is busy", async t => {
+  for (const status of ["failed", "interrupted"]) {
+    const db = open();
+    t.after(() => db.close());
+    const record = { ...task, target: "https://app.t3.codes/threads/remote/mcp%3Aworker", deferRecovery: true };
+    assert.ok(recordTask(db, record).tracked);
+    const runs = [{ ...terminal, runId: "newer", status: "running" },
+      { ...terminal, status, requestedAt: new Date(at - 100000).toISOString(), error: "private details" }];
+    const api = source({ ...metadata, thread: { ...thread, activeRunId: "newer" }, recentRuns: runs });
+    await reconcile(db, api, clock);
+    await reconcile(db, api, clock);
+    assert.equal(db.prepare("SELECT outcome FROM handoffs").get()?.outcome, status);
+    assert.equal(enqueue(db, run, "task", "late success", at, undefined, { outcome: "completed", runId: run }).duplicate, true);
+    const sent: string[] = [];
+    await deliver(db, discord(sent), () => at + 6 * 3600000);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, status === "failed" ? /provider access and quota/ : /interrupted/);
+    assert.doesNotMatch(sent[0]!, /private|completed/i);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM recovery_notes").get()?.n, 1);
+  }
+});
+
+test("a clean run cannot close blocked work, and only verified owned work can settle", async t => {
+  const db = open();
+  t.after(() => db.close());
+  const item = { ...task, owned: true, state: "blocked" };
+  assert.ok(recordTask(db, item).tracked);
+  let scheduled = true, reads = 0, settled = 0, changed = false;
+  const api = new T3(async (_, params) => {
+    const { name, arguments: args } = params as { name: string; arguments: Record<string, string> };
+    if (name === "list_scheduled_tasks") return { tasks: scheduled ? [{ boundThreadId: thread.threadId }] : [] };
+    if (name === "t3_thread_organize") {
+      assert.deepEqual(args, { threadId: thread.threadId, environmentId: "remote", action: "settle" });
+      settled++;
+      return {};
+    }
+    return { items: [], recentRuns: [terminal], thread: { ...thread, projectId: "test", status: "completed",
+      createdBy: "agent", creationSource: "mcp", archived: false, settled: false,
+      latestRunId: changed && ++reads > 1 ? "another" : run } };
+  }, "remote");
+  const check = () => reconcile(db, new Map([["remote", api]]), clock);
+  await check();
+  assert.equal(db.prepare("SELECT state FROM assignments").get()?.state, "blocked");
+  assert.ok(recordTask(db, task).tracked);
+  await check();
+  assert.equal(settled, 0);
+  await deliver(db, discord([]), () => at + 6 * 3600000);
+  await check();
+  assert.equal(settled, 0);
+  scheduled = false;
+  changed = true;
+  await check();
+  assert.equal(settled, 0);
+  changed = false;
+  await check();
+  await check();
+  assert.equal(settled, 1);
+});

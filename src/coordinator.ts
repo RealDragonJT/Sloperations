@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { answered } from "./continuity.js";
 import { DatabaseSync } from "node:sqlite";
 import { attached, voiceNote, type Message, type Owner } from "./discord.js";
 import type { Cli } from "./host.js";
@@ -10,6 +12,7 @@ export type CoordinatorConfig = Owner & {
   attachments?: Pick<Attachments, "receive">;
   report?: (reason: string) => void;
   compact?: boolean;
+  direct?: boolean;
   eventsReady: () => boolean;
   project: string;
   provider: string;
@@ -36,6 +39,7 @@ const sentAt = (id: string) => /^\d{15,22}$/.test(id) ? Number(BigInt(id) >> 22n
 export class Coordinator {
   private db: DatabaseSync;
   private queue = Promise.resolve();
+  private closing = false;
 
   constructor(path: string, private config: CoordinatorConfig, private run: Cli) {
     this.db = new DatabaseSync(path);
@@ -56,7 +60,7 @@ export class Coordinator {
   }
 
   // About links a Discord reply to the server request card it answers.
-  receive(event: Event, send: Send, about = "") {
+  receive(event: Event, send: Send, about = "", selection = false) {
     if (!isOwnerDM(this.config, event)) return Promise.resolve();
     const files = attached(event);
     const reply = event.type === 19;
@@ -97,7 +101,7 @@ export class Coordinator {
       const context = warning ? "Skipped files. Never infer missing contents or act on incomplete instructions.\n" +
         warning + "\n" : "";
       return prefix + timing + note + context + prompt + event.content;
-    }, send, reply || spoken ? {} : undefined);
+    }, send, selection || reply || spoken ? {} : undefined);
   }
 
   discuss(id: string, question: Question, send: Send) {
@@ -136,6 +140,8 @@ export class Coordinator {
     const turns = this.config.turns;
     // The rest of a turn runs outside the queue, so follow-ups can reach it.
     let following: Promise<void> | undefined;
+    const turn = this.config.direct && typeof input !== "string" ? randomUUID() : undefined;
+    const sent = turn ? () => answered(this.db, turn, () => !this.closing) : undefined;
     const result = this.queue.then(async () => {
       const { userId, dmChannelId, project, provider, model } = this.config;
       const key = [userId, dmChannelId, project];
@@ -161,12 +167,16 @@ export class Coordinator {
       };
       if (thread && await asking()) return;
       this.db.prepare("INSERT INTO received VALUES (?)").run(id);
-      const prompt = typeof input === "string" ? input : await input(turns && thread ? this.timing(id, turns, busy) : "");
+      let prompt = typeof input === "string" ? input : await input(turns && thread ? this.timing(id, turns, busy) : "");
       if (!prompt) return;
+      if (turn) {
+        this.db.prepare("INSERT INTO dm_inputs VALUES (?)").run(turn);
+        prompt = prompt.replace("\n", "\n[send_message turn " + turn + "]\n");
+      }
       if (turns && thread) {
         try {
           following = (await turns.submit(String(thread), id, prompt, !!strict?.alone || typeof input === "string",
-            text => send(text, id), strict?.live)).done;
+            text => send(text, id), strict?.live, sent)).done;
           strict?.accepted?.();
           return;
         } catch (error) {
@@ -189,14 +199,16 @@ export class Coordinator {
         this.db.prepare("UPDATE conversation SET thread=? WHERE owner=? AND channel=? AND project=?")
           .run(result.threadId, ...key);
       }
-      if (result.status === "waiting") return;
+      if (result.status === "waiting" || (result.status === "completed" && await sent?.())) return;
       if (result.status !== "completed" || typeof result.reply !== "string" || !result.reply.trim()) {
         throw new Error("No coordinator reply");
       }
       await send(result.reply, id);
     });
     this.queue = result.catch(() => {});
-    return result.then(() => following);
+    return result.then(() => following).finally(() => {
+      if (turn) this.db.prepare("DELETE FROM dm_inputs WHERE turn=?").run(turn);
+    });
   }
 
   // Server chat shares this conversation but never the reply path. What the run
@@ -245,11 +257,12 @@ export class Coordinator {
     return "Sent" + (at === undefined ? "" : " " + new Date(at).toISOString()) + (early
       ? " before your reply to their previous DM reached them." : " while you were on other work.") +
       " It doesn't answer or approve anything you said or asked after that." + (early
-      ? " Nothing you wrote this turn has reached them yet. End with one message covering every owner DM in this turn."
+      ? " Only confirmed send_message replies have reached them. Cover the newest DM too."
       : "") + "\n";
   }
 
   async close() {
+    this.closing = true;
     await this.queue;
     await this.config.turns?.close();
     this.db.close();

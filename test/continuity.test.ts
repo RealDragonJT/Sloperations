@@ -282,3 +282,46 @@ test("a compact DM carries only its origin and new content", async () => {
     channel_id: "private", content: "Hi" }, async text => assert.equal(text, "hello"));
   await coordinator.close();
 });
+
+test("direct replies deduplicate retries, expire old buttons and allow fallback after a failed send", async t => {
+  const { direct, answered } = await import("../src/continuity.js");
+  const { select } = await import("../src/choices.js");
+  const db = openStore(":memory:", "test", { userId: "owner", dmChannelId: "private", bot: "bot", project: "test" }, policy({}));
+  t.after(() => db.close());
+  db.exec("INSERT INTO dm_inputs VALUES ('one')");
+  const id = direct(db, "one", "test", "Pick", { mode: "buttons", options: ["A","B","C","D","E","F"] });
+  let now = Date.now(), nonce = "", fail = true, sent = 0;
+  const drain = () => deliver(db, {
+    async send(_, payload) {
+      if (nonce) assert.equal(nonce, payload.nonce);
+      nonce = payload.nonce;
+      if (fail) throw new Error("offline");
+      sent++;
+      const rows = (payload as { components?: { components: unknown[] }[] }).components!;
+      assert.deepEqual(rows.map(r => r.components.length), [5,1]);
+      return { id: "receipt", content: "Pick" };
+    }, async edit() { assert.fail(); },
+  }, () => now);
+  await assert.rejects(drain());
+  assert.equal(direct(db, "one", "test", "Pick"), id);
+  now += 6000;
+  fail = false;
+  await drain();
+  assert.equal(sent, 1);
+  assert.equal(await answered(db, "one"), true);
+  const token = db.prepare("SELECT token FROM chat_choices").get()!.token;
+  db.exec("UPDATE chat_choices SET created=0");
+  assert.equal(select(db, { id: "interaction", user: { id: "owner", username: "Owner", bot: false },
+    customId: "chat:" + token + ":0", guildId: null, channelId: "private",
+    message: { id: "receipt", author: { id: "bot" } } }), undefined);
+  direct(db, "one", "next", "Next");
+  nonce = "";
+  fail = true;
+  await assert.rejects(drain());
+  now += 6000;
+  await assert.rejects(drain());
+  assert.equal(await answered(db, "one"), false);
+  fail = false;
+  await drain();
+  assert.equal(sent, 1);
+});
