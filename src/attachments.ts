@@ -199,6 +199,10 @@ export class Attachments {
     return row;
   }
 
+  usable(token: string) {
+    try { return typeof this.source(token, this.inbound(token).data) === "string"; } catch { return false; }
+  }
+
   // Ends access at once. The next cleanup removes the bytes.
   expire(tokens: string[]) {
     for (const token of tokens) this.db.prepare("UPDATE media.files SET expires=0 WHERE token=? AND job IS NULL").run(token);
