@@ -597,7 +597,7 @@ export class GuildChat {
     const parent = event.type === 19 ? event.referenced_message : undefined;
     // Quoting someone's message to the coordinator could let in one that was dropped.
     // If it did get in, the coordinator already has it under this ID. An edit can hide that it was one.
-    const quote = parent && (parent.author.id === this.options.bot ||
+    const quote = parent && !this.dropped.has(parent.id) && (parent.author.id === this.options.bot ||
       (!parent.edited_timestamp && !this.directed({ ...parent, guild_id: event.guild_id })));
     // An older file someone replies to can be fetched too. One in a dropped message never gets a record.
     if (this.options.attachments && parent && quote && parent.channel_id === event.channel_id && ["owner", "person"].includes(this.kind(parent))) {
