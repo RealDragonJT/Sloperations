@@ -1,3 +1,4 @@
+import { noteGuildOwner } from "./activity.js";
 import { ask, controls, posted as bindChoice, type Choice } from "./choices.js";
 import { Routes, type REST } from "discord.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -221,7 +222,7 @@ export class GuildChat {
     return !this.stopping && !!this.db.prepare(`SELECT 1 FROM guilds WHERE guild=? AND ${available}`).get(guild);
   }
 
-  async receive(event: GuildEvent) {
+  async receive(event: GuildEvent, fromChoice = false) {
     const guild = event.guild_id;
     if (!guild || this.stopping || event.author.id === this.options.bot || (event.type !== 0 && event.type !== 19)) return;
     const switched = /^!guild (on|off)$/.exec(event.content.trim())?.[1];
@@ -232,7 +233,7 @@ export class GuildChat {
     if (!this.enabled(guild)) return;
     // Bots can answer with only an embed.
     if (!event.content.trim() && !attached(event).length && !this.directed(event)) return;
-    this.add(event);
+    this.add(event, fromChoice);
   }
 
   // A mention, a role ping or a reply. Discord can leave out the message a reply answers,
@@ -246,7 +247,7 @@ export class GuildChat {
   }
 
   // Every server message enters here, and only here.
-  private add(event: GuildEvent) {
+  private add(event: GuildEvent, fromChoice: boolean) {
     const guild = event.guild_id!;
     const addressed = this.directed(event);
     // Without wake access, a message to the coordinator goes no further. It isn't kept as
@@ -263,6 +264,7 @@ export class GuildChat {
     if (!this.db.prepare("INSERT OR IGNORE INTO guild_messages VALUES (?,?,?,?)")
       .run(event.id, guild, event.channel_id, Date.now()).changes) return;
     const line = this.line(event);
+    if (!fromChoice && line.from.kind === "owner") noteGuildOwner(this.db, guild, event.channel_id, event.id);
     if (this.options.attachments && (line.from.kind === "owner" || line.from.kind === "person")) noteFiles(this.db, event, line.from.name, addressed);
     this.db.exec("DELETE FROM guild_askers WHERE message NOT IN (SELECT message FROM guild_messages); DELETE FROM guild_uploads WHERE id NOT IN (SELECT id FROM guild_outbox)");
     this.db.prepare("INSERT OR REPLACE INTO guild_askers VALUES (?,?)").run(event.id, JSON.stringify({ ...line.from, threadIn: this.options.parent?.(event.channel_id) }));

@@ -21,6 +21,19 @@ export function noteDM(db: DatabaseSync, owner: Owner, event: Message & { id: st
   remember(db, "discord", Number(BigInt(event.id) >> 22n) + 1420070400000, now);
 }
 
+// Only approval cards in this exact channel can use this activity. Never
+// store it as private Discord activity, even for the same owner.
+export function noteGuildOwner(db: DatabaseSync, guild: string, channel: string, id: string, now = Date.now()) {
+  if (!/^\d{15,22}$/.test(id)) return;
+  db.prepare("DELETE FROM owner_activity WHERE source LIKE 'card:%' AND at<=?").run(now - windowMs);
+  remember(db, "card:" + guild + ":" + channel, Number(BigInt(id) >> 22n) + 1420070400000, now);
+}
+
+export function cardActive(db: DatabaseSync, guild: string, channel: string, now = Date.now()) {
+  return !!db.prepare("SELECT 1 FROM owner_activity WHERE source=? AND at>? AND at<=?")
+    .get("card:" + guild + ":" + channel, now - windowMs, now);
+}
+
 export function active(db: DatabaseSync, now: number, includeT3: boolean) {
   return !!db.prepare(`SELECT 1 FROM owner_activity WHERE at>? AND at<=?
     AND (source='discord' OR (source='t3' AND ?=1))`).get(now - windowMs, now, Number(includeT3));

@@ -2,11 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { answer, body, ownerReply, prompt, type Discord, type Message, type Owner } from "./discord.js";
 import { Ledger, type Ticket } from "./ledger.js";
 import { ResponseDenied, type Input, type Question, type T3 } from "./t3.js";
-import type { Action, Panels } from "./panel.js";
+import { choiceRow, dmControls, type Action, type Panels } from "./panel.js";
 
 export type Source = {
   t3: T3;
   panels?: Panels;
+  environmentId?: string;
   // Only enable for sources whose question text may be disclosed to Discord.
   shareQuestions?: boolean;
 };
@@ -96,7 +97,7 @@ export class Bridge {
 
   private async replace(t: Ticket, reason: string) {
     const content = t.machine + " · " + reason;
-    if (!t.panel) return this.discord.edit(this.owner.dmChannelId, t.messageId!, body(content));
+    if (!t.panel) return this.discord.edit(this.owner.dmChannelId, t.messageId!, { ...body(content), components: [] });
     const panels = this.sources.get(t.machine)?.panels;
     if (!panels) throw new Error("Panel route unavailable");
     await panels.close(t, content);
@@ -122,7 +123,7 @@ export class Bridge {
     if (t.state !== "queued") return;
     const q = t.kind === "user_input" && source.shareQuestions === true
       ? await source.t3.read(t) : null;
-    if (q && source.panels) {
+    if (q && source.panels && !t.fingerprint) {
       const hash = fingerprint(q);
       const data = await source.panels.prepare(t, q, hash);
       if (data && (!t.panel || t.panel === data.panel)) {
@@ -134,19 +135,22 @@ export class Bridge {
     }
     // A lost receipt must never route a changed question to a second destination.
     if (t.panel) throw new Error("Question route or prompt changed");
-    const preview = q && prompt(t.machine, q);
+    const components = q ? dmControls(t, q, source.environmentId) : undefined;
+    const preview = q && prompt(t.machine, q, !!components);
+    const hash = q && preview ? fingerprint(q) : null;
+    if (hash) this.ledger.pinDM(t, hash);
     const fallback = t.kind === "approval" ? "Review a permission request in T3."
       : "Open T3 to answer a question.";
     const content = preview ?? t.machine + " · " + fallback;
     const sent = await this.discord.send(this.owner.dmChannelId, {
-      ...body(content), nonce: t.nonce, enforce_nonce: true,
+      ...body(content), ...(preview && components ? { components } : {}), nonce: t.nonce, enforce_nonce: true,
     });
     // A retry with the same nonce can return the original DM after a prompt change.
-    if (sent.content !== content) {
+    if (sent.content !== content || (t.fingerprint && t.fingerprint !== hash)) {
       this.ledger.delivered(t, sent.id, null);
       return this.localOnly({ ...t, messageId: sent.id });
     }
-    this.ledger.delivered(t, sent.id, q && preview ? fingerprint(q) : null);
+    this.ledger.delivered(t, sent.id, hash);
   }
 
   private async localOnly(t: Ticket, reason = "Check this request in T3 before continuing.") {
@@ -171,7 +175,10 @@ export class Bridge {
       if (!t || t.kind !== "user_input" || t.state !== "open") return "ignored";
       const source = this.sources.get(t.machine);
       if (source?.shareQuestions !== true) return "ignored";
-      if (action ? !t.panel || !await source.panels?.authorize(t, action) : t.panel) return "ignored";
+      if (t.panel) {
+        if (!action || action.dm || !await source.panels?.authorize(t, action)) return "ignored";
+      } else if (action && (!action.dm || action.channel !== this.owner.dmChannelId ||
+          action.nonce !== t.nonce || !/^pick-\d{1,2}$/.test(action.action))) return "ignored";
       if (!await source.t3.isPending(t)) {
         await this.finish(t);
         return "closed";
@@ -181,6 +188,7 @@ export class Bridge {
         await this.localOnly(t);
         return "changed";
       }
+      if (action?.dm && choiceRow(t, q)?.mode !== action.dm) return "ignored";
       if (action?.action === "discuss") {
         return { question: q, link: source.panels!.link(t)! };
       }

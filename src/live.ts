@@ -165,7 +165,7 @@ async function start() {
       const local = m.alias === machine;
       const api = apis.get(m.environmentId)!;
       configured.set(m.alias, {
-        t3: api, shareQuestions: local ? shareQuestions : m.shareQuestions === true,
+        t3: api, environmentId: m.environmentId, shareQuestions: local ? shareQuestions : m.shareQuestions === true,
         panels: m.questionChannels && new Panels(client.rest, target, manifest, m, api,
           local ? setting("T3_PROJECT") : undefined),
       });
@@ -295,7 +295,7 @@ async function start() {
         }
         await event.deferUpdate().catch(() => {});
         void event.editReply({ components: [] }).catch(() => {});
-        if (answer.guild_id) await chat!.receive(answer);
+        if (answer.guild_id) await chat!.receive(answer, true);
         else {
           noteDM(store!, owner, answer);
           await coordinator.receive(answer, send, "", true);
@@ -310,7 +310,7 @@ async function start() {
       void requests.click(event).catch(() => log("Server request button not acknowledged"));
       return;
     }
-    void onControl(event, { guildId: guild, botId, ownerId: userId }, bridge, coordinator, send)
+    void onControl(event, { guildId: guild, botId, ownerId: userId, dmChannelId: dm.id }, bridge, coordinator, send)
       .catch(() => log("Discord question interaction failed. Check T3 before retrying."));
   });
   client.on(Events.Raw, packet => {

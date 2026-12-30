@@ -88,6 +88,12 @@ export class Ledger {
     return this.db.prepare("SELECT * FROM tickets WHERE messageId=?").get(messageId) as Ticket | undefined;
   }
 
+  // A nonce retry may return the original message even if the question ID
+  // or options changed without changing the visible text.
+  pinDM(t: Ticket, hash: string) {
+    this.db.prepare("UPDATE tickets SET fingerprint=? WHERE nonce=? AND fingerprint IS NULL").run(hash, t.nonce);
+  }
+
   pinPanel(t: Ticket, panel: string) {
     this.db.prepare("UPDATE tickets SET panel=? WHERE nonce=? AND panel IS NULL").run(panel, t.nonce);
   }

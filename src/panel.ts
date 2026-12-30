@@ -7,28 +7,44 @@ import type { Question, T3 } from "./t3.js";
 
 type API = Pick<REST, "get" | "post" | "patch">;
 type Address = { name: string; channel: string; guild: string; hash: string };
-export type Action = { message: string; channel: string; nonce: string; action: string; text?: string };
+export type Action = { message: string; channel: string; nonce: string; action: string; text?: string; dm?: "button" | "select" };
+
+function threadUrl(environment: string, thread: string) {
+  return "https://app.t3.codes/threads/" + encodeURIComponent(environment) + "/" + encodeURIComponent(thread);
+}
+
+const row = (components: object[]) => ({ type: 1, components });
+const link = (url: string) => ({ type: 2, style: 5, label: "Open in T3", url });
+
+export function choiceRow(t: Ticket, q: Question) {
+  const prefix = "sq:" + t.nonce + ":";
+  const options = q.options.map(o => o.label);
+  if (!options.length || options.length > 25 || options.some(o => o.length > 100) ||
+      new Set(options).size !== options.length) return null;
+  const buttons = options.length <= 5 && options.every(label => label.length <= 80);
+  return { mode: buttons ? "button" : "select", row: row(buttons
+    ? options.map((label, i) => ({ type: 2, style: 1, label, custom_id: prefix + "pick-" + i }))
+    : [{ type: 3, custom_id: prefix + "select", placeholder: "Choose an answer",
+        options: options.map((label, i) => ({ label, value: String(i) })) }]) };
+}
+
+export function dmControls(t: Ticket, q: Question, environment?: string) {
+  const choices = choiceRow(t, q);
+  if (!choices) return;
+  const url = environment && threadUrl(environment, t.threadId);
+  return url && url.length <= 512 ? [choices.row, row([link(url)])] : [choices.row];
+}
 
 export function controls(t: Ticket, q: Question, url: string, coordinator: string) {
-  const prefix = "sq:" + t.nonce + ":";
-  const button = (label: string, id: string, style = 2) =>
-    ({ type: 2, style, label, custom_id: prefix + id });
-  const row = (components: object[]) => ({ type: 1, components });
-  const options = q.options.map(o => o.label);
-  if (options.length > 25 || options.some(o => o.length > 100) ||
-      new Set(options).size !== options.length) return null;
-  const components = [];
-  const choices = options.length <= 5 && options.every(label => label.length <= 80);
-  if (options.length) {
-    components.push(row(choices
-      ? options.map((label, i) => button(label, "pick-" + i, 1))
-      : [{ type: 3, custom_id: prefix + "select", placeholder: "Choose an answer",
-          options: options.map((label, i) => ({ label, value: String(i) })) }]));
-  }
+  const button = (label: string, id: string) =>
+    ({ type: 2, style: 2, label, custom_id: "sq:" + t.nonce + ":" + id });
+  const choices = choiceRow(t, q);
+  if (q.options.length && !choices) return null;
+  const components = choices ? [choices.row] : [];
   const actions: object[] = [];
   if (q.allowCustomAnswer) actions.push(button("Custom answer", "custom"));
   actions.push(button("Discuss with " + coordinator, "discuss"),
-    { type: 2, style: 5, label: "Open in T3", url });
+    link(url));
   components.push(row(actions));
   const details = q.options.filter(o => o.description && o.description !== o.label)
     .map(o => o.label + " — " + o.description);
@@ -80,8 +96,7 @@ export class Panels {
     if (!name || !this.machine.questionChannels?.includes(name)) return;
     const channel = this.manifest.routes[name]!.channelId;
     const address = { name, channel, guild: this.target.guildId, hash };
-    const url = "https://app.t3.codes/threads/" + encodeURIComponent(this.machine.environmentId) +
-      "/" + encodeURIComponent(t.threadId);
+    const url = threadUrl(this.machine.environmentId, t.threadId);
     const payload = controls(t, q, url, (this.manifest.identities.coordinator || "coordinator").slice(0, 60));
     if (!payload) return;
     return { panel: JSON.stringify(address), payload };

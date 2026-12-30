@@ -1,3 +1,5 @@
+import type { Interaction } from "discord.js";
+import { onControl } from "../src/interactions.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -275,4 +277,113 @@ test("malformed pages fail before checkpointing, and history gaps are surfaced",
   machine.truncated = true;
   assert.deepEqual(await sync(), { more: false, truncated: true });
   assert.equal(inbox.messages.size, 1);
+});
+
+const dmTarget = { guildId: "guild", botId: "bot", ownerId: owner.userId, dmChannelId: owner.dmChannelId };
+function control(inbox: Inbox, id: string, index = 0) {
+  return inbox.messages.get(id)!.components![0]!.components[index] as {
+    custom_id: string; type: number; label?: string; options?: { label: string; value: string }[];
+  };
+}
+
+async function click(bridge: Bridge, id: string, customId: string, patch: object = {}) {
+  let ack = "";
+  await onControl({
+    customId, guildId: null, channelId: owner.dmChannelId, applicationId: dmTarget.botId,
+    message: { id, author: { id: dmTarget.botId } }, user: { id: owner.userId },
+    isButton: () => true, isStringSelectMenu: () => false, isModalSubmit: () => false,
+    deferReply: async () => {}, editReply: async (text: string) => { ack = text; }, ...patch,
+  } as unknown as Interaction, dmTarget, bridge, { discuss: async () => assert.fail() }, async () => assert.fail());
+  return ack;
+}
+
+test("forwarded DM buttons bind the owner, channel, bot, machine and request across restart", async t => {
+  const { app, machine, other, inbox, sync, restart, sources } = await setup(t);
+  sources.get("first")!.environmentId = "desktop";
+  machine.ask();
+  other.ask();
+  await sync();
+  await app.bridge.sync("second");
+  const dm = inbox.messages.get("1")!;
+  assert.match(dm.content, /Choose below.*Reply/);
+  assert.deepEqual(dm.components![1]!.components, [
+    { type: 2, style: 5, label: "Open in T3", url: "https://app.t3.codes/threads/desktop/thread-1" },
+  ]);
+  const button = control(inbox, "1", 1);
+  assert.equal(button.type, 2);
+  assert.equal(button.label, "JSON");
+  await restart();
+  for (const patch of [{ guildId: "guild" }, { channelId: "other" }, { applicationId: "other" },
+    { user: { id: "guest" } }, { user: { id: owner.userId, bot: true } },
+    { message: { id: "1", author: { id: "other" } } },
+    { message: { id: "1", author: { id: "bot" }, webhookId: "webhook" } }]) {
+    await click(app.bridge, "1", button.custom_id, patch);
+  }
+  await click(app.bridge, "2", button.custom_id);
+  await click(app.bridge, "1", button.custom_id.replace("pick-1", "discuss"));
+  assert.deepEqual(machine.answers, []);
+  assert.deepEqual(other.answers, []);
+  await Promise.all([click(app.bridge, "1", button.custom_id), click(app.bridge, "1", button.custom_id)]);
+  assert.deepEqual(machine.answers, [{ format: "JSON" }]);
+  assert.deepEqual(inbox.messages.get("1")!.components, []);
+  assert.equal(await app.bridge.reply(reply("1", "2")), "ignored");
+  assert.equal(await app.bridge.reply(reply("2", "1")), "accepted");
+  assert.deepEqual(other.answers, [{ format: "CSV" }]);
+});
+
+test("forwarded dropdowns select exact labels and reject invalid, changed or expired questions", async t => {
+  const { app, machine, sync, inbox } = await setup(t);
+  const options = Array.from({ length: 6 }, (_, i) => ({ label: "Option " + i, description: "Details" }));
+  machine.questions = [{ ...question, options, allowCustomAnswer: true }];
+  for (const requestId of ["a", "b", "c", "d"]) machine.ask({ ...ticket, requestId });
+  await sync();
+  const menu = control(inbox, "1");
+  assert.equal(menu.type, 3);
+  assert.deepEqual(menu.options![5], { label: "Option 5", value: "5" });
+  const choose = (id: string, ...values: string[]) => click(app.bridge, id, control(inbox, id).custom_id,
+    { isButton: () => false, isStringSelectMenu: () => true, values });
+  await choose("1", "6");
+  await choose("1", "1", "2");
+  await click(app.bridge, "1", menu.custom_id.replace("select", "pick-1"));
+  assert.equal(machine.answers.length, 0);
+  assert.match(await choose("1", "5"), /sent to T3/);
+  assert.equal(await app.bridge.reply(reply("2", "some other answer")), "accepted");
+  machine.pending.delete("c");
+  assert.match(await choose("3", "1"), /resolved/);
+  machine.questions = [{ ...question, options: options.reverse(), allowCustomAnswer: true }];
+  assert.match(await choose("4", "2"), /changed/);
+  assert.deepEqual(machine.answers, [{ format: "Option 5" }, { format: "some other answer" }]);
+  for (const body of inbox.messages.values()) assert.deepEqual(body.components, []);
+});
+
+test("DM controls preserve the numbered fallback and never attach to unsupported requests", async t => {
+  const { app, machine, sync, inbox } = await setup(t);
+  machine.questions = [{ ...question, options: [{ label: "x".repeat(81), description: "" }] }];
+  machine.ask();
+  await sync();
+  assert.equal(control(inbox, "1").type, 3);
+  machine.questions = [{ ...question, options: Array.from({ length: 26 }, (_, i) => ({ label: String(i), description: "" })) }];
+  machine.ask({ ...ticket, requestId: "many" });
+  await sync();
+  assert.equal(inbox.messages.get("2")!.components, undefined);
+  assert.equal(await app.bridge.reply(reply("2", "26")), "accepted");
+  machine.ask({ ...ticket, kind: "approval", requestId: "permission" });
+  await sync();
+  assert.equal(inbox.messages.get("3")!.components, undefined);
+  assert.deepEqual(machine.answers, [{ format: "25" }]);
+});
+
+test("a lost DM receipt cannot rebind controls when only the underlying question ID changes", async t => {
+  const { app, machine, sync, inbox, restart } = await setup(t);
+  machine.ask();
+  inbox.loseReceipt = true;
+  await assert.rejects(sync());
+  const id = control(inbox, "1").custom_id;
+  await restart();
+  inbox.loseReceipt = false;
+  machine.questions = [{ ...question, id: "other" }];
+  await sync();
+  assert.deepEqual(inbox.messages.get("1")!.components, []);
+  assert.match(await click(app.bridge, "1", id), /no longer active/);
+  assert.deepEqual(machine.answers, []);
 });
