@@ -611,8 +611,10 @@ export class GuildChat {
         throw Object.assign(new Error("Not the coordinator's message"), { status: 403 });
       }
       if (!live()) return;
-      if (action === "edit") await this.rest.patch(route, { signal, body: { ...content, components: [] } });
-      else {
+      if (action === "edit") {
+        const hasChoice = this.db.prepare("SELECT 1 FROM chat_choices WHERE message=?").get(message);
+        await this.rest.patch(route, { signal, body: hasChoice ? { ...content, components: [] } : content });
+      } else {
         await this.rest.delete(route, { signal });
         this.db.prepare("DELETE FROM guild_posts WHERE message=?").run(message);
       }
