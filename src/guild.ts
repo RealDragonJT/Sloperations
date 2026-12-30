@@ -10,7 +10,7 @@ import { transaction } from "./handoffs.js";
 import { issue, type Received } from "./intake.js";
 import { sensitive, type Upload } from "./media.js";
 import { followUp, requestTables, useFollowUp, withdrawRequests } from "./requests.js";
-import { countFiles, findFiles, noteFiles, sharedTables, sweepFiles, type Fetched } from "./shared-files.js";
+import { extendFiles, findFiles, noteFiles, sharedTables, sweepFiles, type Fetched } from "./shared-files.js";
 
 type User = { id: string; username?: string; global_name?: string | null; bot?: boolean };
 export type GuildEvent = Omit<Message, "author"> & {
@@ -177,6 +177,7 @@ export class GuildChat {
   private flushing: Promise<void> | undefined;
   private fetching: Promise<void> | undefined;
   private nextSweep = 0;
+  private dropped = new Set<string>();
   private poll: NodeJS.Timeout;
   private stopping = false;
   private sending: { guild: string; abort: AbortController; user?: string } | undefined;
@@ -246,7 +247,13 @@ export class GuildChat {
     const addressed = this.directed(event);
     // Without wake access, a message to the coordinator goes no further. It isn't kept as
     // context either, so it can't ride along with another message or sway the decider.
-    if (addressed && (event.webhook_id || !allowed(this.db, guild, event.author.id, "wake"))) return;
+    // Discord can deliver a message twice, and access may have been granted in between.
+    if (this.dropped.has(event.id)) return;
+    if (addressed && (event.webhook_id || !allowed(this.db, guild, event.author.id, "wake"))) {
+      this.dropped.add(event.id);
+      if (this.dropped.size > 1000) this.dropped.delete(this.dropped.values().next().value!);
+      return;
+    }
     this.db.prepare("DELETE FROM guild_outbox WHERE sent<?").run(Date.now() - 86400000);
     this.db.prepare("DELETE FROM guild_messages WHERE at<?").run(Date.now() - 86400000);
     if (!this.db.prepare("INSERT OR IGNORE INTO guild_messages VALUES (?,?,?,?)")
@@ -594,15 +601,18 @@ export class GuildChat {
       (!parent.edited_timestamp && !this.directed({ ...parent, guild_id: event.guild_id })));
     // An older file someone replies to can be fetched too. One in a dropped message never gets a record.
     if (this.options.attachments && parent && quote && parent.channel_id === event.channel_id && ["owner", "person"].includes(this.kind(parent))) {
-      noteFiles(this.db, { ...parent, guild_id: event.guild_id }, this.name(parent), false);
+      noteFiles(this.db, { ...parent, guild_id: event.guild_id }, this.name(parent), false, event.id);
     }
-    const files = parent ? countFiles(this.db, parent.id) : 0;
+    // Discord can leave the parent out. Its ID is enough for one already on record.
+    const replied = event.type === 19 ? parent?.id ?? event.message_reference?.message_id : undefined;
+    const known = replied ? extendFiles(this.db, replied, event) : undefined;
     return {
       id: event.id,
       from: { id, name: this.name(event), kind: this.kind(event) },
       text: cut(event.content, 2000),
       ...(attached(event).length ? { files: attached(event).length } : {}),
-      ...(parent ? { replyTo: { id: parent.id, from: parent.author.id, ...(quote ? { text: cut(parent.content, 200) } : {}), ...(files ? { files } : {}) } } : {}),
+      ...(parent || known ? { replyTo: { id: replied!, from: parent?.author.id ?? known!.from,
+        ...(parent && quote ? { text: cut(parent.content, 200) } : {}), ...(known ? { files: known.files } : {}) } } : {}),
     };
   }
 

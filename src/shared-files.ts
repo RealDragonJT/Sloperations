@@ -26,17 +26,18 @@ export type Fetched = { files?: Received[]; note?: string; unavailable?: string[
 const created = (id: string) => Number((BigInt(id) >> 22n) + 1420070400000n);
 
 // Only for a message that passed the wake gate, or one that such a message replies to.
-export function noteFiles(db: DatabaseSync, event: GuildEvent, name: string, addressed: boolean) {
+export function noteFiles(db: DatabaseSync, event: GuildEvent, name: string, addressed: boolean, reply = event.id) {
   const files = attached(event);
   if (files.length) db.prepare("INSERT OR IGNORE INTO guild_shared VALUES (?,?,?,?,?,?,?,?,?,?)")
     .run(event.id, event.guild_id!, event.channel_id, event.author.id, name, event.content.slice(0, 200).replace(/[\uD800-\uDBFF]$/, ""),
-      JSON.stringify(files.map(file => label(file).type)), Number(addressed), created(event.id), Date.now());
+      JSON.stringify(files.map(file => label(file).type)), Number(addressed), created(event.id), created(reply));
 }
 
-// How many files a message someone replies to has. The reply keeps them available for another day.
-export function countFiles(db: DatabaseSync, message: string) {
-  const row = db.prepare("UPDATE guild_shared SET seen=? WHERE message=? RETURNING types").get(Date.now(), message);
-  return row ? JSON.parse(String(row.types)).length as number : 0;
+// A reply keeps the files of a known message available for a day from then. Returns its sender and how many it has.
+export function extendFiles(db: DatabaseSync, message: string, reply: GuildEvent) {
+  const row = db.prepare("UPDATE guild_shared SET seen=max(seen,?) WHERE message=? AND guild=? AND channel=? RETURNING user,types")
+    .get(created(reply.id), message, reply.guild_id!, reply.channel_id);
+  return row && { from: String(row.user), files: JSON.parse(String(row.types)).length as number };
 }
 
 export function sweepFiles(db: DatabaseSync, guild: string | null = null) {
@@ -67,7 +68,7 @@ export function listFiles(db: DatabaseSync) {
 }
 
 // The tool process has no Discord access. It asks the bridge, which looks the message up again.
-// A finished result is always handed over once. Asking again after that retries whatever failed.
+// A finished result goes to every call that waited for it, or else to the next one. Asking again after that retries whatever failed.
 export async function fetchFiles(db: DatabaseSync, files: Pick<Attachments, "usable">, message: string, wait = 45000) {
   const look = (first: boolean) => transaction(db, (): Fetched | undefined => {
     const file = findFiles(db, message, true);
@@ -76,7 +77,7 @@ export async function fetchFiles(db: DatabaseSync, files: Pick<Attachments, "usa
     if (!row && !first) return { error: "The download was cancelled. Try again." };
     if (row && row.result === null) return; // On its way.
     const done = row && JSON.parse(String(row.result)) as Fetched;
-    if (done && (!row.given || (!done.error && !done.unavailable)) && (done.files ?? []).every(f => files.usable(f.token))) {
+    if (done && (!first || !row.given || (!done.error && !done.unavailable)) && (done.files ?? []).every(f => files.usable(f.token))) {
       db.prepare("UPDATE guild_fetches SET given=1 WHERE message=?").run(message);
       return done;
     }

@@ -999,6 +999,9 @@ test("an edit can't open a message that was dropped, or one from before a wake r
   assert.deepEqual(s.lines().map((l: { replyTo: object }) => l.replyTo), [dropped, revoked].map(e => ({ id: e.id, from: artist.id })));
   assert.doesNotMatch(s.prompts[0]!, /HIDDEN/);
   assert.deepEqual(await s.call("guild_files", {}), []);
+  setAccess(s.db, server, artist.id, "wake", true);
+  await s.chat.receive(dropped); // Discord delivers it a second time.
+  await sleep(20);
   for (const e of [dropped, revoked]) assert.match((await s.grab(e.id)).error, /No files/);
 });
 
@@ -1038,6 +1041,15 @@ test("a finished fetch is handed over once, but not after a revoke", async t => 
   assert.equal(s.cdn.urls.length, 2);
   // Finished, but access ends before the tool collects it.
   s.db.prepare("UPDATE guild_fetches SET given=0").run();
+  s.cdn.gate = new Promise(done => { go = done; });
+  assert.equal((await s.grab(e.id)).files.length, 1);
+  const both = [s.grab(e.id), fetchFiles(s.db, s.files, e.id)];
+  await until(() => s.cdn.urls.length === 3);
+  await sleep(300);
+  go();
+  for (const one of await Promise.all(both)) assert.equal(one.files.length, 1);
+  assert.equal(s.cdn.urls.length, 3, "calls waiting together share one download");
+  s.db.prepare("UPDATE guild_fetches SET given=0").run();
   for (const on of [false, true]) setAccess(s.db, server, artist.id, "media", on);
   const late = await s.grab(e.id);
   assert.ok(late.error && !late.files);
@@ -1058,4 +1070,29 @@ test("a forwarded file without text can be fetched, and nothing is noted while a
   await plain.receive(event(owner, "private words", { attachments: [file(lobby)] }));
   await until(() => !s.db.prepare("SELECT 1 FROM guild_shared").get());
   await plain.close();
+});
+
+test("a file stays available for a day from when it was sent or replied to, not from delivery", async t => {
+  const s = await setup(t);
+  const ago = (ms: number) => sentAt(Date.now() - ms), hour = 3600000;
+  const file1 = event(owner, "old", { id: ago(24.1 * hour), attachments: [file(lobby)] });
+  const file2 = event(owner, "replied", { id: ago(23.9 * hour), attachments: [file(lobby)] });
+  const file3 = event(owner, "late reply", { id: ago(48 * hour), attachments: [file(lobby)] });
+  for (const e of [file1, file2]) await s.say(e);
+  await s.say(event(owner, "too late", { id: ago(24.1 * hour), referenced_message: file3 }));
+  await until(() => s.prompts.length === 1);
+  await s.end();
+  // Discord left out the message, but its ID is enough.
+  await s.say(event(owner, "this one", { type: 19, message_reference: { message_id: file2.id } }));
+  await until(() => s.prompts.length === 2);
+  assert.deepEqual(s.lines()[0].replyTo, { id: file2.id, from: owner.id, files: 1 });
+  assert.ok(Number(s.db.prepare("SELECT seen FROM guild_shared WHERE message=?").get(file2.id)!.seen) > Date.now() - 60000);
+  for (const e of [file1, file3]) assert.match((await s.grab(e.id)).error, /No files/);
+  assert.equal((await s.grab(file2.id)).files.length, 1);
+  // The same ID from another channel changes nothing.
+  await s.end();
+  s.db.prepare("UPDATE guild_shared SET seen=5").run();
+  await s.say(event(owner, "elsewhere", { type: 19, channel_id: thread, message_reference: { message_id: file2.id } }));
+  await until(() => s.prompts.length === 3);
+  assert.ok(!("replyTo" in s.lines()[0]));
 });
