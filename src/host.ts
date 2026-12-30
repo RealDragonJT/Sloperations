@@ -58,7 +58,11 @@ export function localMcp(port: number, run: Cli = cli, request = fetch, answerTo
     const name = "name" in params ? params.name : null;
     const args = ("arguments" in params && params.arguments || {}) as Record<string, unknown>;
     const dm = method === "tools/call" && !!answerToken && steering(name, args, steerThread?.());
-    if (!dm && (method === "events/poll"
+    const settle = name === "t3_thread_organize" && args.action === "settle" && typeof args.threadId === "string" &&
+      Object.keys(args).every(k => ["threadId", "environmentId", "action"].includes(k));
+    const schedules = name === "list_scheduled_tasks" && typeof args.projectId === "string" &&
+      Object.keys(args).every(k => ["projectId", "environmentId"].includes(k));
+    if (!dm && !(method === "tools/call" && (settle || schedules)) && (method === "events/poll"
         ? name !== "thread.needs_input" && name !== "thread.input_resolved"
         : method !== "tools/call" || typeof name !== "string" || !["t3_pending_request", "t3_thread_list",
           "t3_project_list", "t3_environment_links", "t3_thread_read"].includes(name))) {

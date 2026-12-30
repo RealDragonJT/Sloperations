@@ -540,3 +540,63 @@ test("the delivered reply is the last one from that exact run", async () => {
   assert.equal(await read("chat", "a"), "final");
   assert.equal(await read("chat", "none"), "");
 });
+
+test("an immediate question, its mid-work click and the next steer each own their delivery", async t => {
+  const { openStore, direct, deliver, policy } = await import("../src/continuity.js");
+  const { select } = await import("../src/choices.js");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join((await import("node:os")).tmpdir(), "turn-"));
+  const path = join(dir, "test.db");
+  const db = openStore(path, config.project, { ...config, bot: "bot" }, policy({}));
+  const { host, turns } = setup();
+  const coordinator = new Coordinator(path, { ...config, direct: true, turns }, async () => assert.fail());
+  db.prepare("INSERT INTO conversation VALUES ('owner','private','space','chat')").run();
+  t.after(async () => { await coordinator.close(); db.close(); rmSync(dir, { recursive: true }); });
+  const sent: string[] = [];
+  const send = async (text: string) => { sent.push(text); };
+  const turn = (id: string) => /send_message turn ([\w-]+)/.exec(host.prompts.get("m:" + id)!)![1]!;
+  let key = "";
+  const drain = () => deliver(db, {
+    async send(_, payload) {
+      const rows = (payload as { components?: { components: { custom_id: string }[] }[] }).components;
+      if (rows) key = rows[0]!.components[0]!.custom_id;
+      sent.push(payload.content);
+      return { id: "msg", content: payload.content };
+    }, async edit() { assert.fail(); },
+  });
+  const first = coordinator.receive(event("a", "start"), send);
+  await until(() => host.prompts.has("m:a"));
+  const id = turn("a");
+  direct(db, id, "update", "Working");
+  direct(db, id, "update", "Duplicate");
+  direct(db, id, "question", "Continue?", "yes_no");
+  await drain();
+  assert.deepEqual(sent, ["Working", "Continue?"]);
+  const click = { customId: key, guildId: null, channelId: "private", message: { id: "msg", author: { id: "bot" } },
+    id: "b", user: { id: "owner", username: "name", bot: false } };
+  assert.equal(select(db, { ...click, user: { ...click.user, id: "guest" } }), undefined);
+  assert.equal(select(db, { ...click, message: { ...click.message, id: "another" } }), undefined);
+  const answer = select(db, click)!;
+  assert.equal(select(db, click), undefined);
+  const second = coordinator.receive(answer, send);
+  await until(() => host.steers.length === 1);
+  assert.match(host.prompts.get("m:b")!, /owner.*Yes.*Continue/);
+  host.read();
+  direct(db, turn("b"), "follow", "Continuing");
+  await drain();
+  host.finish("");
+  await Promise.all([first, second]);
+  assert.equal(direct(db, id, "late", "no"), undefined);
+  assert.deepEqual(sent, ["Working", "Continue?", "Continuing"]);
+  const next = coordinator.receive(event("c", "more"), send);
+  await until(() => host.prompts.has("m:c"));
+  direct(db, turn("c"), "one", "One");
+  await drain();
+  const last = coordinator.receive(event("d", "and two"), send);
+  await until(() => host.steers.length === 2);
+  host.read();
+  host.finish("Two");
+  await Promise.all([next, last]);
+  assert.deepEqual(sent.slice(-2), ["One", "Two"]);
+});

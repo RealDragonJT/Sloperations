@@ -1,3 +1,4 @@
+import { ask, controls, posted as bindChoice, type Choice } from "./choices.js";
 import { Routes, type REST } from "discord.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -126,7 +127,7 @@ export function turnKey(db: DatabaseSync) {
 // and reactions need a message the bridge received, in a server turn only from its channel. Edits and deletions need
 // one it posted through guild_reply. An owner's answer to a request allows one more reply.
 export function queuePost(db: DatabaseSync, message: string, action: Action, value: string | null = null,
-                          extra: { request?: string; files?: Files } = {}) {
+                          extra: { request?: string; files?: Files; choice?: Choice } = {}) {
   if (action === "react") {
     value = [value, value + "\uFE0F"].find(emoji => emojiPattern.test(emoji!)) ?? null;
     if (!value) return { status: "refused", reason: "Use one standard emoji." };
@@ -149,6 +150,8 @@ export function queuePost(db: DatabaseSync, message: string, action: Action, val
     if (files && !to) {
       return { status: "refused", reason: "Files can only answer someone with media access. Reply with text." };
     }
+    if (extra.choice && (!value || JSON.stringify(value).length > 1700))
+      return { status: "refused", reason: "Include a short question." };
     if (extra.request) useFollowUp(db, extra.request);
     // An edit can be repeated. Everything else happens once per message.
     const id = [message, action, action === "react" ? value : action === "edit" ? randomUUID() : extra.request ?? ""].join(":");
@@ -156,6 +159,7 @@ export function queuePost(db: DatabaseSync, message: string, action: Action, val
       .run(id, target.guild!, target.channel!, message, action, value);
     // A cancelled reply to the same message must not lend this one its files.
     if (added.changes) db.prepare("DELETE FROM guild_uploads WHERE id=?").run(id);
+    if (added.changes && extra.choice) ask(db, id, value!, extra.choice, String(target.guild));
     if (added.changes && files) {
       files.attach(job(id), Date.now());
       db.prepare("INSERT INTO guild_uploads VALUES (?,?,?)").run(id, files.count, to!.user);
@@ -363,6 +367,7 @@ export class GuildChat {
       if (on) return;
       this.db.prepare("INSERT OR REPLACE INTO guild_offs VALUES (?,?)").run(guild, Date.now());
       this.options.attachments?.forget(guild);
+      this.db.prepare("DELETE FROM chat_choices WHERE guild=?").run(guild);
       this.db.prepare("DELETE FROM guild_outbox WHERE guild=?").run(guild);
       this.db.prepare("DELETE FROM guild_messages WHERE guild=?").run(guild);
       this.db.exec("DELETE FROM guild_askers WHERE message NOT IN (SELECT message FROM guild_messages); DELETE FROM guild_uploads WHERE id NOT IN (SELECT id FROM guild_outbox)");
@@ -577,7 +582,7 @@ export class GuildChat {
       await this.rest.put(Routes.channelMessageOwnReaction(channel, message, encodeURIComponent(value!)), { signal });
     } else if (action === "reply") {
       const post = (text: string | null, files?: Upload[]) => this.rest.post(Routes.channelMessages(channel), { signal, files, body: {
-        ...content, content: text, nonce: createHash("sha256").update(id).digest("hex").slice(0, 24), enforce_nonce: true,
+        ...content, ...controls(this.db, id), content: text, nonce: createHash("sha256").update(id).digest("hex").slice(0, 24), enforce_nonce: true,
         message_reference: { message_id: message, channel_id: channel, guild_id: guild, fail_if_not_exists: true },
       } }) as Promise<{ id: string }>;
       const files = this.files(id, guild);
@@ -594,6 +599,7 @@ export class GuildChat {
         if (!files || !value || ![400, 403, 413].includes(error?.status) || !live()) throw error;
         return textOnly();
       });
+      bindChoice(this.db, id, channel, posted.id);
       this.db.prepare("INSERT OR IGNORE INTO guild_posts VALUES (?,?,?,?,?)").run(posted.id, guild, channel, message, Date.now());
     } else {
       // Discord lets moderators delete anyone's message. Check whose this is first.
@@ -605,11 +611,12 @@ export class GuildChat {
         throw Object.assign(new Error("Not the coordinator's message"), { status: 403 });
       }
       if (!live()) return;
-      if (action === "edit") await this.rest.patch(route, { signal, body: content });
+      if (action === "edit") await this.rest.patch(route, { signal, body: { ...content, components: [] } });
       else {
         await this.rest.delete(route, { signal });
         this.db.prepare("DELETE FROM guild_posts WHERE message=?").run(message);
       }
+      this.db.prepare("DELETE FROM chat_choices WHERE message=?").run(message);
     }
   }
 
