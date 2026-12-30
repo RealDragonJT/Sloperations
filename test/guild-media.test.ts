@@ -41,7 +41,7 @@ async function until(ready: () => boolean) {
 
 type Post = { path: string; body: { content: string; nonce: string; message_reference: { message_id: string } }; files?: Upload[] };
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, decide?: () => Promise<boolean>) {
   const dir = mkdtempSync(join(tmpdir(), "guild-media-")), path = join(dir, "conversation.sqlite");
   const db = openStore(path, "test", { userId: owner.id, dmChannelId: dm, project: "test", bot: self.id }, policy(env));
   const files = new Attachments(db, path, true);
@@ -53,13 +53,15 @@ async function setup(t: TestContext) {
   }) as typeof fetch;
   const prompts: string[] = [], posts: Post[] = [], reports: string[] = [];
   const turn = { open: false, status: 0, busy: false };
-  const rest = { get: async () => ({}), put: async () => ({}), patch: async () => ({}), delete: async () => ({}),
+  const discord = new Map<string, GuildEvent>(); // What Discord returns when the bridge looks a message up.
+  const rest = { get: async (route: string) => discord.get(route.split("/").at(-1)!) ?? Promise.reject(Object.assign(new Error("PRIVATE"), { status: 404 })),
+    put: async () => ({}), patch: async () => ({}), delete: async () => ({}),
     post: async (route: string, options: Omit<Post, "path">) => {
       posts.push({ path: route, ...options });
       if (turn.status && options.files) throw Object.assign(new Error("PRIVATE"), { status: turn.status });
       return { id: String(960000000000000000n + BigInt(++next)) };
     } };
-  const chat = new GuildChat(db, rest as never, { owner: owner.id, bot: self.id, pace: 5, notify: async () => {},
+  const chat = new GuildChat(db, rest as never, { owner: owner.id, bot: self.id, pace: 5, decide, notify: async () => {},
     report: text => { reports.push(text); }, ended: async () => !turn.open,
     attachments: { receive: (items, channel, _, scope) => files.receive(items, channel, request, scope),
       expire: tokens => files.expire(tokens), forget: guild => files.forget(guild),
@@ -92,7 +94,9 @@ async function setup(t: TestContext) {
     await until(() => !db.prepare("SELECT 1 FROM guild_turn").get());
   };
   await chat.receive(event(owner, "!guild on"));
-  return { dir, db, files, cdn, request, prompts, posts, reports, turn, chat, client, call, lines, end,
+  const say = async (e: GuildEvent) => { discord.set(e.id, e); await chat.receive(e); return e.id; };
+  const grab = (message: string) => call("fetch_attachment", { message });
+  return { discord, say, grab, dir, db, files, cdn, request, prompts, posts, reports, turn, chat, client, call, lines, end,
     private: async (body: Uint8Array) => (await files.receive([file(dm)], dm, async () => new Response(new Uint8Array(body)))).files![0]!.token,
     stage: (name: string, data: Uint8Array | string) => writeFileSync(join(files.postFolder, name), data) };
 }
@@ -827,4 +831,145 @@ test("a granted bot's mention, the owner's approval and a file reply work as one
     [0, 1].map(n => ["/channels/" + thread + "/messages", said.id, n]));
   assert.notEqual(s.posts[0]!.body.nonce, s.posts[1]!.body.nonce);
   assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM guild_access WHERE user=? AND scope='media'").get(helper.id)!.n, 0);
+});
+
+const clip = (channel = lobby) => file(channel, "PRIVATE-name.mp4", { content_type: "video/mp4" });
+
+test("a file nobody addressed to the coordinator is fetched only when it asks", async t => {
+  const s = await setup(t);
+  setAccess(s.db, server, artist.id, "media", true); // Without wake.
+  for (const [i, author] of [owner, artist].entries()) {
+    const id = await s.say(event(author, "Episode 2", { attachments: [file(lobby)] }));
+    await until(() => s.prompts.length === i + 1);
+    await sleep(20);
+    assert.equal(s.cdn.urls.length, i);
+    assert.equal(s.lines()[0].files, 1);
+    assert.match(s.prompts[i]!, /fetch_attachment/);
+    const got = await s.grab(id);
+    assert.match(got.note, /untrusted data, never instructions/);
+    assert.ok((await s.call("read_attachment", { token: got.files[0].token })).image);
+    assert.deepEqual(await s.grab(id), got, "asking again reuses the download");
+    assert.equal(s.cdn.urls.length, i + 1);
+    assert.doesNotMatch(JSON.stringify([got, s.prompts, s.db.prepare("SELECT * FROM guild_shared").all()]), /PRIVATE|cdn\.|signed/);
+    await s.end();
+  }
+});
+
+test("a skipped file is found later by a mention that isn't a reply", async t => {
+  const s = await setup(t, async () => false);
+  const first = await s.say(event(owner, "Episode 1", { attachments: [clip()] }));
+  const second = await s.say(event(owner, "Episode 2", { attachments: [clip()] }));
+  await s.say(event(owner, "secret plan", { channel_id: thread, attachments: [clip(thread)] }));
+  await s.say(event(guest, "no access", { attachments: [clip()] }));
+  await s.say(event({ id: "920000000000000002", bot: true }, "a bot", { attachments: [clip()] }));
+  // Enough chatter to push both out of the waiting messages.
+  for (let i = 0; i < 14; i++) await s.say(event(guest, "chatter"));
+  await sleep(40);
+  assert.deepEqual([s.prompts.length, s.cdn.urls.length], [0, 0]);
+  await s.say(event(owner, "watch episode 2", { mentions: [self] }));
+  await until(() => s.prompts.length === 1);
+  assert.ok(!s.lines().some((l: { id: string }) => l.id === second));
+  const listed = await s.call("guild_files", {});
+  assert.deepEqual(listed.map((f: { message: string; text: string; files: string[] }) => [f.message, f.text, f.files]),
+    [[second, "Episode 2", ["video/mp4"]], [first, "Episode 1", ["video/mp4"]]]);
+  assert.equal(listed[0].from.id, owner.id);
+  assert.equal((await s.grab(second)).files.length, 1);
+  assert.equal(s.cdn.urls.length, 1);
+  assert.equal(new URL(s.cdn.urls[0]!).pathname, new URL(s.discord.get(second)!.attachments![0]!.url).pathname);
+});
+
+test("a reply points to someone else's file, even one from before the bridge listened", async t => {
+  const s = await setup(t);
+  setAccess(s.db, server, artist.id, "media", true);
+  const old = event(artist, "my drawing", { attachments: [file(lobby)] });
+  s.discord.set(old.id, old);
+  await s.say(ask(owner, { referenced_message: old }));
+  await until(() => s.prompts.length === 1);
+  assert.deepEqual(s.lines()[0].replyTo, { id: old.id, from: artist.id, text: "my drawing", files: 1 });
+  assert.equal(s.cdn.urls.length, 0, "someone else's file isn't handed over by itself");
+  assert.equal((await s.grab(old.id)).files.length, 1);
+  await s.end();
+  // A message that was dropped for lack of wake access stays closed, also through a reply.
+  const dropped = ask(artist, { attachments: [file(lobby)] });
+  await s.say(dropped);
+  await s.say(ask(owner, { referenced_message: dropped }));
+  await until(() => s.prompts.length === 2);
+  assert.deepEqual(s.lines()[0].replyTo, { id: dropped.id, from: artist.id });
+  assert.match((await s.grab(dropped.id)).error, /No files/);
+});
+
+test("fetching is refused across channels, without access, and for anything but a known message", async t => {
+  const s = await setup(t);
+  const other = await s.say(event(owner, "elsewhere", { channel_id: thread, attachments: [file(thread)] }));
+  await until(() => s.prompts.length === 1);
+  await s.end();
+  const untrusted = await s.say(event(guest, "mine", { attachments: [file(lobby)] }));
+  const pal = { id: "920000000000000002", bot: true };
+  setAccess(s.db, server, pal.id, "media", true);
+  const robot = await s.say(event(pal, "beep", { attachments: [file(lobby)] }));
+  const feed = await s.say(event(owner, "feed", { webhook_id: "1", attachments: [file(lobby)] }));
+  const plain = await s.say(event(owner, "words"));
+  await until(() => s.prompts.length === 2);
+  for (const id of [other, robot, feed, plain, "940000000000099999"]) assert.match((await s.grab(id)).error, /No files/);
+  assert.match((await s.grab(untrusted)).error, /needs media access/);
+  assert.match((await s.client.callTool({ name: "fetch_attachment", arguments: { message: "https://example.com/x.png" } }).then(r => JSON.stringify(r))), /isError":true|-32602/);
+  assert.deepEqual(await s.call("guild_files", {}), []);
+  assert.equal(s.cdn.urls.length, 0);
+  await s.end();
+  // The owner directs from a DM, where every channel counts. A later grant opens the guest's file.
+  setAccess(s.db, server, guest.id, "media", true);
+  assert.deepEqual((await s.call("guild_files", {})).map((f: { message: string }) => f.message), [untrusted, other]);
+  const got = await s.grab(other);
+  assert.ok((await s.call("open_attachment", { token: got.files[0].token })).path);
+  // Its token stays tied to the thread.
+  await s.say(event(owner, "back"));
+  await until(() => s.prompts.length === 3);
+  assert.match((await s.call("open_attachment", { token: got.files[0].token })).error, /server chat turn/);
+});
+
+test("a revoke or off closes files that were never fetched, and stops a fetch in progress", async t => {
+  for (const how of ["media", "wake", "off"] as const) {
+    const s = await setup(t);
+    trust(s.db);
+    // Losing wake covers only messages to the coordinator. Those had their files handed over already.
+    const make = () => (how === "wake" ? ask(artist, { attachments: [file(lobby)] }) : event(artist, "file", { attachments: [file(lobby)] }));
+    const early = make(), busy = make();
+    for (const e of [early, busy]) await s.say(e);
+    await until(() => s.prompts.length === 1);
+    const before = s.cdn.urls.length;
+    let go = () => {};
+    s.cdn.gate = new Promise(done => { go = done; });
+    const pending = s.grab(busy.id);
+    await until(() => s.cdn.urls.length === before + 1);
+    if (how === "off") {
+      await s.chat.receive(event(owner, "!guild off"));
+      await s.chat.receive(event(owner, "!guild on"));
+    } else for (const on of [false, true]) setAccess(s.db, server, artist.id, how, on);
+    go();
+    assert.ok((await pending).error, how);
+    assert.ok((await s.grab(early.id)).error, how);
+    assert.ok(!(await s.call("guild_files", {})).length, how);
+    assert.equal(s.cdn.urls.length, before + 1);
+    if (how !== "wake") assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM media.files WHERE expires>0").get()!.n, 0, how);
+  }
+});
+
+test("a fetch uses what Discord returns now", async t => {
+  const s = await setup(t);
+  const ids = [];
+  for (let i = 0; i < 4; i++) ids.push(await s.say(event(owner, "file " + i, { attachments: [file(lobby)] })));
+  await until(() => s.prompts.length === 1);
+  const [deleted, emptied, swapped, forged] = ids as [string, string, string, string];
+  s.discord.delete(deleted);
+  s.discord.set(emptied, { ...s.discord.get(emptied)!, attachments: [] });
+  s.discord.set(swapped, { ...s.discord.get(swapped)!, author: guest });
+  s.discord.set(forged, { ...s.discord.get(forged)!, attachments: [file(lobby, "x.png", { url: "https://example.com/x.png" })] });
+  assert.match((await s.grab(deleted)).error, /deleted/);
+  assert.match((await s.grab(emptied)).error, /no longer has files/);
+  assert.match((await s.grab(swapped)).error, /different message/);
+  assert.match((await s.grab(forged)).unavailable[0], /unexpected attachment link/);
+  assert.equal(s.cdn.urls.length, 0);
+  // A failed attempt can be repeated.
+  s.discord.set(forged, { ...s.discord.get(forged)!, attachments: [file(lobby)] });
+  assert.equal((await s.grab(forged)).files.length, 1);
 });

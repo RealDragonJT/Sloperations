@@ -35,6 +35,8 @@ export function setAccess(db: DatabaseSync, guild: string, user: string, scope: 
       db.prepare("INSERT OR REPLACE INTO guild_revokes VALUES (?,?,?)").run(guild, user, Date.now());
       db.prepare("UPDATE guild_uploads SET count=0 WHERE user=? AND id IN (SELECT id FROM guild_outbox WHERE guild=?)").run(user, guild);
     }
+    // Losing wake drops waiting messages to the coordinator. Their files go with them.
+    if (!on && scope === "wake") db.prepare("DELETE FROM guild_shared WHERE guild=? AND user=? AND addressed=1").run(guild, user);
     return db.prepare(on ? "INSERT OR IGNORE INTO guild_access VALUES (?,?,?)"
       : "DELETE FROM guild_access WHERE guild=? AND user=? AND scope=?").run(guild, user, scope).changes > 0;
   });

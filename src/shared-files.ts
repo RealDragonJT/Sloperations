@@ -1,0 +1,84 @@
+import type { DatabaseSync } from "node:sqlite";
+import { setTimeout as sleep } from "node:timers/promises";
+import { allowed, available } from "./access.js";
+import type { Attachments } from "./attachments.js";
+import { attached } from "./discord.js";
+import type { GuildEvent } from "./guild.js";
+import { transaction } from "./handoffs.js";
+import type { Received } from "./intake.js";
+import { label } from "./media.js";
+
+const day = 86400000;
+
+// Which server messages carry files. Nothing is downloaded until the coordinator asks for it.
+export const sharedTables = `
+  CREATE TABLE IF NOT EXISTS guild_shared (
+    message TEXT PRIMARY KEY, guild TEXT NOT NULL, channel TEXT NOT NULL, user TEXT NOT NULL, name TEXT NOT NULL,
+    text TEXT NOT NULL, types TEXT NOT NULL, addressed INTEGER NOT NULL, posted INTEGER NOT NULL, seen INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS guild_fetches (message TEXT PRIMARY KEY, at INTEGER NOT NULL, result TEXT);
+`;
+
+export type Shared = { message: string; guild: string; channel: string; user: string; name: string; text: string; types: string; posted: number };
+export type Fetched = { files?: Received[]; note?: string; unavailable?: string[]; error?: string };
+
+// Only for a message that passed the wake gate, or one that such a message replies to. Returns how many files it has.
+export function noteFiles(db: DatabaseSync, event: GuildEvent, name: string, addressed: boolean, posted: number) {
+  const files = attached(event);
+  if (files.length) db.prepare(`INSERT INTO guild_shared VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(message) DO UPDATE SET seen=excluded.seen`)
+    .run(event.id, event.guild_id!, event.channel_id, event.author.id, name, event.content.slice(0, 200).replace(/[\uD800-\uDBFF]$/, ""),
+      JSON.stringify(files.map(file => label(file).type)), Number(addressed), posted, Date.now());
+  return files.length;
+}
+
+export function countFiles(db: DatabaseSync, message: string) {
+  const row = db.prepare("SELECT types FROM guild_shared WHERE message=?").get(message);
+  return row ? JSON.parse(String(row.types)).length as number : 0;
+}
+
+export function sweepFiles(db: DatabaseSync, guild: string | null = null) {
+  db.prepare("DELETE FROM guild_shared WHERE seen<? OR guild=?").run(Date.now() - day, guild);
+  db.exec("DELETE FROM guild_fetches WHERE message NOT IN (SELECT message FROM guild_shared)");
+}
+
+// A server turn sees only its own channel. Anything from before the server was last turned off stays closed.
+const open = `FROM guild_shared AS file JOIN guilds USING(guild) WHERE ${available} AND seen>?
+  AND NOT EXISTS (SELECT 1 FROM guild_offs AS off WHERE off.guild=file.guild AND off.at>=posted)`;
+const inTurn = ` AND NOT EXISTS (SELECT 1 FROM guild_turn AS turn WHERE turn.guild<>file.guild OR turn.channel<>file.channel)`;
+
+// The sender needs media access now, and no revoke since posting. Nobody needs wake access for this.
+const trusted = (db: DatabaseSync, file: Shared) => allowed(db, file.guild, file.user, "media") &&
+  !db.prepare("SELECT 1 FROM guild_revokes WHERE guild=? AND user=? AND at>=?").get(file.guild, file.user, file.posted);
+
+export function findFiles(db: DatabaseSync, message: string, scoped: boolean): Shared | string {
+  const file = db.prepare(`SELECT file.* ${open}${scoped ? inTurn : ""} AND message=?`).get(Date.now() - day, message) as Shared | undefined;
+  if (!file) return "No files from a person under that message ID in this channel in the last day, or server chat is off.";
+  return trusted(db, file) ? file : "Its sender needs media access here. After a revoke they also need to post the file again.";
+}
+
+export function listFiles(db: DatabaseSync) {
+  return (db.prepare(`SELECT file.* ${open}${inTurn} ORDER BY posted DESC`).all(Date.now() - day) as Shared[])
+    .filter(file => trusted(db, file)).slice(0, 10)
+    .map(({ message, channel, user, name, text, types, posted }) =>
+      ({ message, channel, from: { id: user, name }, text, files: JSON.parse(types), posted: new Date(posted).toISOString() }));
+}
+
+// The tool process has no Discord access. It asks the bridge, which looks the message up again.
+export async function fetchFiles(db: DatabaseSync, files: Pick<Attachments, "usable">, message: string, wait = 45000) {
+  const ready = transaction(db, () => {
+    const file = findFiles(db, message, true);
+    if (typeof file === "string") return { error: file };
+    const last = db.prepare("SELECT result FROM guild_fetches WHERE message=?").get(message);
+    if (last && last.result === null) return; // Already on its way.
+    const old = last && JSON.parse(String(last.result)) as Fetched;
+    if (old?.files?.length && !old.unavailable && old.files.every(f => files.usable(f.token))) return old;
+    db.prepare("INSERT OR REPLACE INTO guild_fetches VALUES (?,?,NULL)").run(message, Date.now());
+  });
+  if (ready) return ready;
+  for (const end = Date.now() + wait; Date.now() < end; await sleep(200)) {
+    const row = db.prepare("SELECT result FROM guild_fetches WHERE message=?").get(message);
+    if (!row) return { error: "The download was cancelled. Try again if the file is still available." };
+    if (row.result !== null) return JSON.parse(String(row.result)) as Fetched;
+  }
+  return { status: "Still downloading. Call again with the same message." };
+}

@@ -10,6 +10,7 @@ import { transaction } from "./handoffs.js";
 import { issue, type Received } from "./intake.js";
 import { sensitive, type Upload } from "./media.js";
 import { followUp, requestTables, useFollowUp, withdrawRequests } from "./requests.js";
+import { countFiles, findFiles, noteFiles, sharedTables, sweepFiles, type Fetched } from "./shared-files.js";
 
 type User = { id: string; username?: string; global_name?: string | null; bot?: boolean };
 export type GuildEvent = Omit<Message, "author"> & {
@@ -28,7 +29,7 @@ type Line = {
   files?: number;
   attachments?: Received[];
   unavailable?: string[];
-  replyTo?: { id: string; from: string; text?: string };
+  replyTo?: { id: string; from: string; text?: string; files?: number };
 };
 type Room = {
   guild: string; lines: Line[]; timer?: NodeJS.Timeout;
@@ -62,6 +63,12 @@ export const guidance = "[Server chat · not an owner DM]\n" +
   "even one from the owner. Use guild_reply, guild_react or no_reply. If someone wants something only the owner can allow, " +
   "use guild_request to ask privately. Your final text is not posted.\n";
 
+// Only when files are on.
+const fileGuidance = "files counts attachments nobody has opened yet. When one matters to the conversation, fetch_attachment " +
+  "gets it by message ID, and guild_files lists recent ones here. If you can't tell which file someone means, ask.\n";
+
+// When Discord created something, read from its ID.
+const created = (id: string) => Number((BigInt(id) >> 22n) + 1420070400000n);
 const cut = (text: string, max: number) => text.slice(0, max).replace(/[\uD800-\uDBFF]$/, "");
 const wakes = (room: Room) => room.addressed.size > 0 || [...room.ordinary.values()].includes(true);
 const emojiPattern = new RegExp("^\\p{RGI_Emoji}$", "v");
@@ -85,6 +92,7 @@ export const guildTables = `
   CREATE TABLE IF NOT EXISTS guild_offs (guild TEXT PRIMARY KEY, at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS guild_uploads (id TEXT PRIMARY KEY, count INTEGER NOT NULL, user TEXT);
   ${requestTables}
+  ${sharedTables}
 `;
 
 // A server turn sees and changes only its own channel. Owner DMs have no such row.
@@ -168,6 +176,7 @@ export class GuildChat {
   private rooms = new Map<string, Room>();
   private work = Promise.resolve();
   private flushing: Promise<void> | undefined;
+  private fetching: Promise<void> | undefined;
   private poll: NodeJS.Timeout;
   private stopping = false;
   private sending: { guild: string; abort: AbortController; user?: string } | undefined;
@@ -178,7 +187,8 @@ export class GuildChat {
 
   constructor(private db: DatabaseSync, private rest: Pick<REST, "get" | "post" | "put" | "patch" | "delete">, private options: Options) {
     this.pace = options.pace ?? 1000;
-    this.poll = setInterval(() => { void this.flush(); }, this.pace);
+    db.exec("DELETE FROM guild_fetches WHERE result IS NULL"); // Nobody is waiting for these any more.
+    this.poll = setInterval(() => { void this.flush(); void this.fetch(); }, this.pace);
     // A server turn from before a restart may still be running.
     if (db.prepare("SELECT 1 FROM guild_turn").get()) this.work = this.follow();
     // Includes servers that are off, in case removing their commands failed earlier.
@@ -241,7 +251,9 @@ export class GuildChat {
     this.db.prepare("DELETE FROM guild_messages WHERE at<?").run(Date.now() - 86400000);
     if (!this.db.prepare("INSERT OR IGNORE INTO guild_messages VALUES (?,?,?,?)")
       .run(event.id, guild, event.channel_id, Date.now()).changes) return;
+    sweepFiles(this.db);
     const line = this.line(event);
+    if (line.from.kind === "owner" || line.from.kind === "person") noteFiles(this.db, event, line.from.name, addressed, Date.now());
     this.db.exec("DELETE FROM guild_askers WHERE message NOT IN (SELECT message FROM guild_messages); DELETE FROM guild_uploads WHERE id NOT IN (SELECT id FROM guild_outbox)");
     this.db.prepare("INSERT OR REPLACE INTO guild_askers VALUES (?,?)").run(event.id, JSON.stringify({ ...line.from, threadIn: this.options.parent?.(event.channel_id) }));
 
@@ -349,6 +361,7 @@ export class GuildChat {
       this.db.prepare("DELETE FROM guild_messages WHERE guild=?").run(guild);
       this.db.exec("DELETE FROM guild_askers WHERE message NOT IN (SELECT message FROM guild_messages); DELETE FROM guild_uploads WHERE id NOT IN (SELECT id FROM guild_outbox)");
       withdrawRequests(this.db, guild);
+      sweepFiles(this.db, guild);
     });
     this.register(guild);
     if (on) return;
@@ -400,7 +413,7 @@ export class GuildChat {
         }
         const note = room.lines.some(line => line.attachments) ? room.note : "";
         // Only what the coordinator hasn't seen. The conversation already holds the rest.
-        return guidance + note + JSON.stringify({ server: room.guild, channel, you: this.options.bot, messages: room.lines.splice(0) });
+        return guidance + (this.options.attachments ? fileGuidance : "") + note + JSON.stringify({ server: room.guild, channel, you: this.options.bot, messages: room.lines.splice(0) });
       });
       if (!composed) {
         if (current() && (room.addressed.size || room.ordinary.size)) this.schedule(channel, room, this.pace * 5);
@@ -421,6 +434,46 @@ export class GuildChat {
       if (ended) this.db.prepare("DELETE FROM guild_turn").run();
       else await sleep(this.pace);
     }
+  }
+
+  // Downloads what the coordinator asked for, one message at a time.
+  fetch() {
+    return this.fetching ??= (async () => {
+      for (const { message } of this.db.prepare("SELECT message FROM guild_fetches WHERE result IS NULL ORDER BY at").all()) {
+        const result = await this.retrieve(String(message));
+        if (this.stopping) return;
+        this.db.prepare("UPDATE guild_fetches SET result=? WHERE message=? AND result IS NULL").run(JSON.stringify(result), message!);
+      }
+    })().catch(() => this.options.report("Server file request failed")).finally(() => { this.fetching = undefined; });
+  }
+
+  // Reads the message from Discord again, so a deleted or edited one gives nothing old. Access may end at any point.
+  private async retrieve(message: string): Promise<Fetched> {
+    const { attachments, report } = this.options;
+    const file = findFiles(this.db, message, false);
+    if (!attachments || typeof file === "string") return { error: typeof file === "string" ? file : "Attachments are off." };
+    const { guild, channel, user } = file;
+    const live = () => !this.stopping && typeof findFiles(this.db, message, false) !== "string";
+    let found: GuildEvent;
+    try { found = await this.rest.get(Routes.channelMessage(channel, message), { signal: this.closing.signal }) as GuildEvent; }
+    catch (error) {
+      return { error: (error as { status?: number }).status === 404 ? "That message was deleted." : "Discord didn't return that message. Try again." };
+    }
+    const kind = this.kind(found);
+    if (found.id !== message || found.channel_id !== channel || found.author.id !== user || (kind !== "owner" && kind !== "person")) {
+      return { error: "Discord returned a different message." };
+    }
+    const files = attached(found);
+    if (!files.length) return { error: "That message no longer has files." };
+    const scope = { guild, channel, live, signal: this.closing.signal };
+    const { files: received = [], note, issues } = await attachments.receive(files, channel, undefined, scope)
+      .catch(() => ({ files: [], note: "", issues: [issue(1, null)] }));
+    if (!live()) {
+      this.cleanup(() => attachments.expire(received.map(f => f.token)));
+      return { error: "Access to that file ended." };
+    }
+    for (const e of issues) report("Server attachment rejected " + JSON.stringify({ index: e.index, reason: e.reason, status: e.status }));
+    return { files: received, ...(note ? { note } : {}), ...(issues.length ? { unavailable: issues.map(e => "File " + e.index + ": " + e.message) } : {}) };
   }
 
   flush() {
@@ -524,19 +577,28 @@ export class GuildChat {
       : author.id === this.options.owner ? "owner" : "person";
   }
 
+  private name({ member, author }: GuildEvent) {
+    return cut(member?.nick || author.global_name || author.username || "unknown", 80);
+  }
+
   // The ID and kind come from Discord. Names are only labels and anyone can copy one.
   private line(event: GuildEvent): Line {
-    const { id, username, global_name } = event.author;
+    const { id } = event.author;
     const parent = event.type === 19 ? event.referenced_message : undefined;
     // Quoting someone's message to the coordinator could let in one that was dropped.
     // If it did get in, the coordinator already has it under this ID.
     const quote = parent && (parent.author.id === this.options.bot || !this.directed({ ...parent, guild_id: event.guild_id }));
+    // An older file someone replies to can be fetched too. One in a dropped message never gets a record.
+    if (parent && quote && parent.channel_id === event.channel_id && ["owner", "person"].includes(this.kind(parent))) {
+      noteFiles(this.db, { ...parent, guild_id: event.guild_id }, this.name(parent), false, created(parent.id));
+    }
+    const files = parent ? countFiles(this.db, parent.id) : 0;
     return {
       id: event.id,
-      from: { id, name: cut(event.member?.nick || global_name || username || "unknown", 80), kind: this.kind(event) },
+      from: { id, name: this.name(event), kind: this.kind(event) },
       text: cut(event.content, 2000),
       ...(event.attachments?.length ? { files: event.attachments.length } : {}),
-      ...(parent ? { replyTo: { id: parent.id, from: parent.author.id, ...(quote ? { text: cut(parent.content, 200) } : {}) } } : {}),
+      ...(parent ? { replyTo: { id: parent.id, from: parent.author.id, ...(quote ? { text: cut(parent.content, 200) } : {}), ...(files ? { files } : {}) } } : {}),
     };
   }
 
@@ -545,6 +607,6 @@ export class GuildChat {
     clearInterval(this.poll);
     for (const room of this.rooms.values()) clearTimeout(room.timer);
     this.closing.abort();
-    await Promise.all([this.flushing, this.registering, ...this.intakes]);
+    await Promise.all([this.flushing, this.fetching, this.registering, ...this.intakes]);
   }
 }
