@@ -10,7 +10,7 @@ import { transaction } from "./handoffs.js";
 import { issue, type Received } from "./intake.js";
 import { sensitive, type Upload } from "./media.js";
 import { followUp, requestTables, useFollowUp, withdrawRequests } from "./requests.js";
-import { extendFiles, findFiles, noteFiles, sharedTables, sweepFiles, type Fetched } from "./shared-files.js";
+import { created, extendFiles, findFiles, noteFiles, sharedTables, sweepFiles, type Fetched } from "./shared-files.js";
 
 type User = { id: string; username?: string; global_name?: string | null; bot?: boolean };
 export type GuildEvent = Omit<Message, "author"> & {
@@ -449,12 +449,43 @@ export class GuildChat {
         sweepFiles(this.db);
         this.nextSweep = Date.now() + 300000;
       }
+      for (const { message, channel } of this.db.prepare("SELECT message,channel FROM guild_lookups WHERE error IS NULL ORDER BY at").all()) {
+        const error = await this.lookUp(String(message), String(channel));
+        if (this.stopping) return;
+        if (error) this.db.prepare("UPDATE guild_lookups SET error=? WHERE message=? AND channel=?").run(error, message!, channel!);
+        else this.db.prepare("DELETE FROM guild_lookups WHERE message=? AND channel=?").run(message!, channel!);
+      }
       for (const { message } of this.db.prepare("SELECT message FROM guild_fetches WHERE result IS NULL ORDER BY at").all()) {
         const result = await this.retrieve(String(message));
         if (this.stopping) return;
         this.db.prepare("UPDATE guild_fetches SET result=? WHERE message=? AND result IS NULL").run(JSON.stringify(result), message!);
       }
     })().catch(() => this.options.report("Server file request failed")).finally(() => { this.fetching = undefined; });
+  }
+
+  // The owner asked for a message the bridge has no record of, such as one from before an upgrade. Puts it on
+  // record, or says why not. Downloading it still goes through every check.
+  private async lookUp(message: string, channel: string): Promise<string | undefined> {
+    if (!this.options.attachments) return "Attachments are off.";
+    const signal = this.closing.signal;
+    let found: GuildEvent;
+    try {
+      const place = await this.rest.get(Routes.channel(channel), { signal }) as { id: string; guild_id?: string };
+      if (place.id !== channel || !place.guild_id || !this.enabled(place.guild_id)) return "Server chat is off there.";
+      found = { ...await this.rest.get(Routes.channelMessage(channel, message), { signal }) as GuildEvent, guild_id: place.guild_id };
+    } catch (error) {
+      return [403, 404].includes((error as { status?: number }).status!) ? "Discord has no such message there, or the bot can't see it."
+        : "Discord didn't return that message. Try again.";
+    }
+    const kind = this.kind(found);
+    if (found.id !== message || found.channel_id !== channel || (found.type !== 0 && found.type !== 19) ||
+      (kind !== "owner" && kind !== "person") || !attached(found).length) return "That isn't a message from a person with files.";
+    // It may have been dropped for lack of wake access, and an edit can hide that.
+    if (kind === "person" && (this.dropped.has(message) || found.edited_timestamp || this.directed(found))) {
+      return "That message can't be looked up. Its sender needs to post the file again.";
+    }
+    if (!this.enabled(found.guild_id!)) return "Server chat is off there.";
+    noteFiles(this.db, found, this.name(found), false, Date.now());
   }
 
   // Reads the message from Discord again, so a deleted or edited one gives nothing old. Access may end at any point.
@@ -601,7 +632,7 @@ export class GuildChat {
       (!parent.edited_timestamp && !this.directed({ ...parent, guild_id: event.guild_id })));
     // An older file someone replies to can be fetched too. One in a dropped message never gets a record.
     if (this.options.attachments && parent && quote && parent.channel_id === event.channel_id && ["owner", "person"].includes(this.kind(parent))) {
-      noteFiles(this.db, { ...parent, guild_id: event.guild_id }, this.name(parent), false, event.id);
+      noteFiles(this.db, { ...parent, guild_id: event.guild_id }, this.name(parent), false, created(event.id));
     }
     // Discord can leave the parent out. Its ID is enough for one already on record.
     const replied = event.type === 19 ? parent?.id ?? event.message_reference?.message_id : undefined;

@@ -941,7 +941,7 @@ test("a revoke or off closes files that were never fetched, and stops a fetch in
     const before = s.cdn.urls.length;
     let go = () => {};
     s.cdn.gate = new Promise(done => { go = done; });
-    const pending = s.grab(busy.id);
+    const pending = s.call("fetch_attachment", { message: busy.id, channel: lobby });
     await until(() => s.cdn.urls.length === before + 1);
     if (how === "off") {
       await s.chat.receive(event(owner, "!guild off"));
@@ -949,6 +949,7 @@ test("a revoke or off closes files that were never fetched, and stops a fetch in
     } else for (const on of [false, true]) setAccess(s.db, server, artist.id, how, on);
     go();
     assert.ok((await pending).error, how);
+    assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM guild_lookups").get()!.n, 0, "a cancelled download isn't looked up");
     assert.ok((await s.grab(early.id)).error, how);
     assert.ok(!(await s.call("guild_files", {})).length, how);
     assert.equal(s.cdn.urls.length, before + 1);
@@ -1031,7 +1032,7 @@ test("a finished fetch is handed over once, but not after a revoke", async t => 
   let go = () => {};
   s.cdn.gate = new Promise(done => { go = done; });
   // The tool gives up before the download ends.
-  assert.match(String((await fetchFiles(s.db, s.files, e.id, 50) as { status: string }).status), /Still downloading/);
+  assert.match(String((await fetchFiles(s.db, s.files, e.id, undefined, 50) as { status: string }).status), /Still downloading/);
   await until(() => s.cdn.urls.length === 1);
   go();
   await until(() => !!s.db.prepare("SELECT 1 FROM guild_fetches WHERE result IS NOT NULL").get());
@@ -1095,4 +1096,82 @@ test("a file stays available for a day from when it was sent or replied to, not 
   await s.say(event(owner, "elsewhere", { type: 19, channel_id: thread, message_reference: { message_id: file2.id } }));
   await until(() => s.prompts.length === 3);
   assert.ok(!("replyTo" in s.lines()[0]));
+});
+
+// A message only Discord knows, as it returns one: without the server's ID.
+const unseen = (s: Awaited<ReturnType<typeof setup>>, author: GuildEvent["author"], extra: Partial<GuildEvent> = {}) => {
+  const { guild_id, ...e } = event(author, "Episode 2", { attachments: [file(extra.channel_id ?? lobby)], ...extra });
+  s.discord.set(e.id, e);
+  for (const id of [lobby, thread]) s.discord.set(id, { id, guild_id: server } as GuildEvent);
+  s.discord.set(dm, { id: dm } as GuildEvent);
+  return e.id;
+};
+
+test("the owner can ask by DM for a file from before the bridge kept records, even days later", async t => {
+  const s = await setup(t);
+  const find = (message: string, channel: string) => s.call("fetch_attachment", { message, channel });
+  for (const age of [3600000, 3 * 86400000]) {
+    const id = unseen(s, owner, { id: sentAt(Date.now() - age) }), before = s.cdn.urls.length;
+    assert.match((await s.grab(id)).error, /add its channel ID/);
+    assert.equal(s.cdn.urls.length, before);
+    const got = await find(id, lobby);
+    assert.ok((await s.call("read_attachment", { token: got.files[0].token })).image);
+    assert.deepEqual(await s.grab(id), got, "on record now");
+    assert.equal(s.cdn.urls.length, before + 1);
+    // Aged out again, it can be looked up again.
+    s.db.prepare("UPDATE guild_shared SET seen=0 WHERE message=?").run(id);
+    assert.deepEqual(await find(id, lobby), got);
+  }
+  assert.equal(s.prompts.length + s.posts.length, 0);
+  assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM guild_lookups").get()!.n, 0);
+  // Another server's turn, or another channel's, still can't reach it.
+  const [id] = s.db.prepare("SELECT message FROM guild_shared").all().map(row => String(row.message));
+  await s.say(event(owner, "hi", { channel_id: thread }));
+  await until(() => s.prompts.length === 1);
+  assert.match((await find(id!, lobby)).error, /No files/);
+});
+
+test("a lookup opens nothing a server turn, a missing grant, a revoke or off would refuse", async t => {
+  const s = await setup(t);
+  const find = (message: string, channel = lobby) => s.call("fetch_attachment", { message, channel });
+  const other = "940000000000000009", closed = "900000000000000009";
+  const mine = unseen(s, owner);
+  await s.say(event(owner, "hi"));
+  await until(() => s.prompts.length === 1);
+  assert.match((await find(mine)).error, /No files/);
+  assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM guild_lookups").get()!.n, 0, "a server turn never starts a lookup");
+  await s.end();
+
+  s.discord.set(other, { id: other, guild_id: closed } as GuildEvent);
+  assert.match((await find(unseen(s, owner, { channel_id: other }), other)).error, /off there/);
+  assert.match((await find(unseen(s, owner, { channel_id: dm }), dm)).error, /off there/);
+  assert.match((await find(mine, thread)).error, /isn't a message/, "the wrong channel");
+  assert.match((await find("940000000000099999")).error, /no such message/);
+  assert.match((await find(mine, "940000000000099998")).error, /no such message/);
+  assert.match((await find(unseen(s, owner, { attachments: [] }))).error, /with files/);
+  assert.match((await find(unseen(s, owner, { webhook_id: "1" }))).error, /from a person/);
+  assert.match((await find(unseen(s, { ...artist, bot: true }))).error, /from a person/);
+  assert.match((await find(unseen(s, guest))).error, /needs media access/);
+
+  trust(s.db);
+  assert.match((await find(unseen(s, artist, { mentions: [self] }))).error, /post the file again/);
+  assert.match((await find(unseen(s, artist, { edited_timestamp: "2026-01-01" }))).error, /post the file again/);
+  // The bridge drops this one while its sender can't wake the coordinator.
+  setAccess(s.db, server, artist.id, "wake", false);
+  const dropped = ask(artist, { attachments: [file(lobby)] });
+  await s.say(dropped);
+  s.discord.set(dropped.id, { ...dropped, mentions: [] });
+  assert.match((await find(dropped.id)).error, /post the file again/);
+  const early = unseen(s, artist);
+  assert.equal(s.cdn.urls.length, 0);
+  assert.ok((await find(unseen(s, artist))).files, "media access is enough");
+
+  await sleep(2);
+  for (const on of [false, true]) setAccess(s.db, server, artist.id, "media", on);
+  assert.match((await find(early)).error, /After a revoke/);
+  for (const how of ["off", "on"]) await s.chat.receive(event(owner, "!guild " + how));
+  assert.match((await find(mine)).error, /No files/);
+  await s.chat.receive(event(owner, "!guild off"));
+  assert.match((await find(mine)).error, /off there/);
+  assert.equal(s.cdn.urls.length, 1);
 });
