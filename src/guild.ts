@@ -466,6 +466,7 @@ export class GuildChat {
   // The owner asked for a message the bridge has no record of, such as one from before an upgrade. Puts it on
   // record, or says why not. Downloading it still goes through every check.
   private async lookUp(message: string, channel: string): Promise<string | undefined> {
+    if (!this.options.attachments) return "Attachments are off.";
     const signal = this.closing.signal;
     let found: GuildEvent;
     try {

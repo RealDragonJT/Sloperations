@@ -81,7 +81,7 @@ export async function fetchFiles(db: DatabaseSync, files: Pick<Attachments, "usa
   let asked = false, started = false; // The lookup and the download, by this call.
   const look = () => transaction(db, (): Fetched | undefined => {
     const file = findFiles(db, message, true);
-    if (file === missing && !db.prepare("SELECT 1 FROM guild_turn").get()) {
+    if (file === missing && !started && !db.prepare("SELECT 1 FROM guild_turn").get()) {
       if (!channel) return { error: missing + " If the owner asked for it, add its channel ID to look it up on Discord." };
       if (!asked) {
         asked = true;

@@ -941,7 +941,7 @@ test("a revoke or off closes files that were never fetched, and stops a fetch in
     const before = s.cdn.urls.length;
     let go = () => {};
     s.cdn.gate = new Promise(done => { go = done; });
-    const pending = s.grab(busy.id);
+    const pending = s.call("fetch_attachment", { message: busy.id, channel: lobby });
     await until(() => s.cdn.urls.length === before + 1);
     if (how === "off") {
       await s.chat.receive(event(owner, "!guild off"));
@@ -949,6 +949,7 @@ test("a revoke or off closes files that were never fetched, and stops a fetch in
     } else for (const on of [false, true]) setAccess(s.db, server, artist.id, how, on);
     go();
     assert.ok((await pending).error, how);
+    assert.equal(s.db.prepare("SELECT COUNT(*) AS n FROM guild_lookups").get()!.n, 0, "a cancelled download isn't looked up");
     assert.ok((await s.grab(early.id)).error, how);
     assert.ok(!(await s.call("guild_files", {})).length, how);
     assert.equal(s.cdn.urls.length, before + 1);
