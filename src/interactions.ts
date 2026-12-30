@@ -4,9 +4,10 @@ import type { Bridge } from "./bridge.js";
 import type { Coordinator } from "./coordinator.js";
 import type { Target } from "./provision.js";
 
-export async function onControl(event: Interaction, target: Target, bridge: Pick<Bridge, "interact">,
+export async function onControl(event: Interaction, target: Target & { dmChannelId?: string }, bridge: Pick<Bridge, "interact">,
                                 coordinator: Pick<Coordinator, "discuss">, send: (text: string) => Promise<void>) {
-  if (event.guildId !== target.guildId || event.applicationId !== target.botId ||
+  const dm = event.guildId === null && !!target.dmChannelId && event.channelId === target.dmChannelId;
+  if ((!dm && event.guildId !== target.guildId) || event.applicationId !== target.botId ||
       event.user.id !== target.ownerId || event.user.bot) return;
   if (!event.isButton() && !event.isStringSelectMenu() && !event.isModalSubmit()) return;
   const message = event.message;
@@ -15,6 +16,7 @@ export async function onControl(event: Interaction, target: Target, bridge: Pick
   if (!parsed) return;
   const nonce = parsed[1]!;
   let action = parsed[2]!;
+  if (dm && (event.isModalSubmit() || !(action.startsWith("pick-") || action === "select"))) return;
   let text: string | undefined;
   if (event.isModalSubmit()) {
     if (action !== "submit") return;
@@ -32,7 +34,8 @@ export async function onControl(event: Interaction, target: Target, bridge: Pick
   } else if (action === "select" || action === "submit") return;
 
   await event.deferReply({ flags: MessageFlags.Ephemeral });
-  const result = await bridge.interact({ nonce, channel: event.channelId!, message: message.id, action, text })
+  const result = await bridge.interact({ nonce, channel: event.channelId!, message: message.id, action, text,
+    dm: dm ? event.isStringSelectMenu() ? "select" : "button" : undefined })
     .catch(() => "uncertain" as const);
   if (typeof result === "object") {
     await event.editReply("I’ll DM you to discuss this. The question stays open.");

@@ -6,6 +6,7 @@ export type Body = {
   content: string;
   allowed_mentions: { parse: never[] };
   flags: 4;
+  components?: { type: number; components: object[] }[];
 };
 export type Discord = {
   send(channelId: string, body: Body & { nonce: string; enforce_nonce: true }, files?: Upload[]):
@@ -59,14 +60,20 @@ export function body(content: string): Body {
   return { content, allowed_mentions: { parse: [] }, flags: 4 };
 }
 
-export function prompt(machine: string, q: Question) {
+export function prompt(machine: string, q: Question, interactive = false) {
   const choices = q.options.map((option, i) =>
     (i + 1) + ". " + option.label + (option.description && option.description !== option.label
       ? " — " + option.description : ""));
   const instruction = choices.length === 0 ? "Reply directly with your answer."
     : q.allowCustomAnswer ? "Reply with a choice number or your own answer."
     : "Reply with a choice number.";
-  const content = [machine + " · T3 question", q.question, ...choices, "", instruction].join("\n");
+  const lines = [machine + " · T3 question", q.question, ...choices, ""];
+  if (interactive) {
+    const hint = "Choose below or use Reply with a number" + (q.allowCustomAnswer ? " or your own answer." : ".");
+    const content = [...lines, hint].join("\n");
+    if (content.length <= 2000) return content;
+  }
+  const content = [...lines, instruction].join("\n");
   return content.length <= 2000 ? content : null;
 }
 

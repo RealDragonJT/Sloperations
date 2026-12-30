@@ -1,3 +1,4 @@
+import { active, cardActive } from "../src/activity.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -487,4 +488,67 @@ test("quiet hours are read from the owner's settings", async t => {
   s.open({ COORDINATOR_GUILDS: "true", COORDINATOR_QUIET_HOURS: "1-3" }).close();
   assert.equal(resting(s.db, Date.UTC(2026, 0, 1, 2), false), true);
   assert.equal(resting(s.db, Date.UTC(2026, 0, 1, 12), false), false);
+});
+
+test("owner guild activity releases held and new cards only in that channel during quiet hours", async t => {
+  const s = await setup(t);
+  s.host.hold = true;
+  const other = "900000000000000002";
+  await s.chat.receive(event(owner, "!guild on", { guild_id: other }));
+  const held = await s.ask();
+  const sibling = await s.ask({}, { channel_id: thread });
+  const elsewhere = await s.ask({}, { guild_id: other });
+  const now = Date.now();
+  const snow = (offset = 0) => String((BigInt(now + offset - 1420070400000) << 22n) + BigInt(++next));
+  await s.chat.receive(event(guest, "hi", { id: snow() }));
+  await s.chat.receive(event({ ...owner, bot: true }, "bot", { id: snow() }));
+  await s.chat.receive(event(owner, "hook", { id: snow(), webhook_id: "hook" }));
+  await s.chat.receive(event(owner, "old", { id: snow(-600000) }));
+  await s.chat.receive(event(owner, "future", { id: snow(600000) }));
+  await s.chat.receive(event(owner, "click", { id: snow() }), true);
+  await s.requests.flush();
+  assert.equal(s.posts.length, 0);
+  s.discord.fail = 1;
+  const message = event(owner, "hey", { id: snow() });
+  await s.chat.receive(message);
+  await until(() => !!s.db.prepare("SELECT card FROM guild_requests WHERE id=?").get(held.id)?.card);
+  await s.chat.receive(message);
+  const fresh = await s.ask({}, {}, owner);
+  await until(() => s.posts.length === 2);
+  await s.requests.flush();
+  assert.deepEqual(s.posts.map(p => p.nonce), [held.id, fresh.id]);
+  assert.equal(active(s.db, Date.now(), true), false);
+  assert.equal(cardActive(s.db, server, lobby, now + 599999), true);
+  assert.equal(cardActive(s.db, server, lobby, now + 600000), false);
+  assert.equal(cardActive(s.db, server, thread), false);
+  assert.equal(cardActive(s.db, other, lobby), false);
+  for (const id of [held.id, fresh.id, sibling.id, elsewhere.id]) assert.equal(s.status(id), "pending");
+  assert.deepEqual(s.turns, []);
+  await s.chat.receive(event(owner, "!guild off"));
+  assert.equal(cardActive(s.db, server, lobby), false);
+});
+
+test("an owner activity window expiring during channel lookup keeps the card held", async t => {
+  const s = await setup(t);
+  await s.requests.close();
+  s.host.hold = true;
+  const snow = String(BigInt(Date.now() - 1420070400000) << 22n);
+  await s.chat.receive(event(owner, "hi", { id: snow }));
+  const { id } = await s.ask();
+  let attempts = 0;
+  const requests = s.create(s.db, s.coordinator, {
+    get: async () => {
+      s.db.exec("UPDATE owner_activity SET at=at-600001");
+      return { type: 0 };
+    },
+    post: async () => { attempts++; return { id: "posted" }; },
+  }, 100000);
+  s.closers.push(() => requests.close());
+  await requests.flush();
+  assert.equal(attempts, 0);
+  assert.equal(s.status(id), "pending");
+  s.host.hold = false;
+  await requests.flush();
+  await requests.flush();
+  assert.equal(attempts, 1);
 });

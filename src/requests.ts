@@ -1,3 +1,4 @@
+import { cardActive } from "./activity.js";
 import { Routes, type ButtonInteraction, type Interaction, type REST } from "discord.js";
 import { randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -32,6 +33,7 @@ const inScope = `guild IN (SELECT guild FROM guilds WHERE enabled=1)
 export function withdrawRequests(db: DatabaseSync, guild?: string) {
   db.prepare(`UPDATE guild_requests SET status='withdrawn',told=1 WHERE (? IS NULL OR guild=?)
     AND (status='pending' OR (status IN ('approved','denied') AND told=0))`).run(guild ?? null, guild ?? null);
+  db.prepare("DELETE FROM owner_activity WHERE source LIKE ?").run(guild ? "card:" + guild + ":%" : "card:%");
   db.prepare("UPDATE guild_requests SET followed=1 WHERE ? IS NULL OR guild=?").run(guild ?? null, guild ?? null);
 }
 
@@ -224,16 +226,22 @@ export class Requests {
     this.failures = 0;
   }
 
-  // Stops a card that is still being sent once its request is no longer open.
+  private held(row: Row) {
+    return this.options.hold() && !cardActive(this.db, row.guild, row.channel);
+  }
+
+  // Stop a queued send if the request closes or the activity window expires.
   recheck() {
-    if (this.sending && (this.stopping || this.get(this.sending.id)?.status !== "pending")) this.sending.abort.abort();
+    if (!this.sending) return;
+    const row = this.get(this.sending.id);
+    if (this.stopping || row?.status !== "pending" || this.held(row)) this.sending.abort.abort();
   }
 
   private async show(id: string) {
     let row = this.get(id);
     if (!row) return;
     if (!row.card) {
-      if (row.status !== "pending" || this.options.hold()) return;
+      if (row.status !== "pending" || this.held(row)) return;
       // A Discord thread is its own channel. Say which one it belongs to.
       if (!row.parent) {
         const place = await this.rest.get(Routes.channel(row.channel)).catch(() => undefined) as
@@ -242,7 +250,7 @@ export class Requests {
           this.db.prepare("UPDATE guild_requests SET parent=? WHERE id=?").run(place.parent_id, id);
         }
         row = this.get(id);
-        if (row?.status !== "pending") return;
+        if (row?.status !== "pending" || this.held(row)) return;
       }
       // Discord returns the first card again for a repeated nonce.
       // discord.js can hold a request back for a rate limit. Stop it if the card is no longer wanted.
