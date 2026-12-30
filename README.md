@@ -279,7 +279,7 @@ For a new worker thread you created exclusively for the job, include `owned: tru
 
 With attachments enabled, `files` takes staged basenames as in `send_owner_files`. The text becomes the caption. Direct replies use the private outbox immediately, including during quiet hours. Scheduled tasks and social messages keep their usual limits.
 
-For a conversational question, include `choice` in `send_message` or `guild_reply`. Use `"yes_no"`, `{"mode":"buttons","options":["First","Second"]}` or `{"mode":"dropdown","options":["First","Second"]}`. Supply 2–25 distinct labels of at most 80 characters. The first valid click within 24 hours sends the original question, choice and verified actor back to that conversation. Only the owner in their DM or someone with wake access in that enabled server can answer. Server replies stay public and may wait for the current turn. These controls grant no permissions. Use the existing owner request flow for permissions and T3 for protected decisions.
+For a conversational question, include `choice` in `send_message` or `guild_reply`. Use `"yes_no"`, `{"mode":"buttons","options":["First","Second"]}` or `{"mode":"dropdown","options":["First","Second"]}`. Supply 2 to 25 distinct labels of at most 80 characters. The first valid click within 24 hours sends the original question, choice and verified actor back to that conversation. Only the owner in their DM or someone with wake access in that enabled server can answer. Server replies stay public and may wait for the current turn. These controls grant no permissions. Use the existing owner request flow for permissions and T3 for protected decisions.
 
 ## Optional project questions
 
