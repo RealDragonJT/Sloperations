@@ -61,6 +61,9 @@ export function openRequest(db: DatabaseSync, ask: Ask) {
       UNION ALL SELECT message,guild,channel,asker,parent,said FROM guild_requests
     ) AS source WHERE message=? AND ${inScope} LIMIT 1`).get(ask.message);
     if (!source) return { status: "refused", reason: "Unknown message in this channel, or server chat is off." };
+    if (JSON.parse(String(source.asker)).kind === "owner") {
+      return { status: "refused", reason: "Owner messages do not need approval cards. Follow the owner's own request directly." };
+    }
     // Compare only with the latest one, so an older approval can't stand in for a later revision.
     const last = db.prepare("SELECT * FROM guild_requests WHERE message=? ORDER BY rowid DESC").get(ask.message) as Row | undefined;
     if (last && ["pending", "approved", "denied"].includes(last.status) && last.kind === ask.kind && last.request === request && last.scope === scope) return { duplicate: true, ...context(last) };
@@ -241,7 +244,13 @@ export class Requests {
     let row = this.get(id);
     if (!row) return;
     if (!row.card) {
-      if (row.status !== "pending" || this.held(row)) return;
+      if (row.status !== "pending") return;
+      // A companion process can outlive a bridge upgrade and still queue owner cards.
+      if (JSON.parse(row.asker).kind === "owner") {
+        this.db.prepare("UPDATE guild_requests SET status='withdrawn',told=1 WHERE id=? AND status='pending'").run(id);
+        return;
+      }
+      if (this.held(row)) return;
       // A Discord thread is its own channel. Say which one it belongs to.
       if (!row.parent) {
         const place = await this.rest.get(Routes.channel(row.channel)).catch(() => undefined) as
