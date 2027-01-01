@@ -2,7 +2,7 @@ import { Bridge } from "./bridge.js";
 import { Inbox, Machine, owner, reply } from "./simulation.js";
 
 const inbox = new Inbox();
-const machine = new Machine();
+const machine = new Machine(120_000);
 const bridge = new Bridge(":memory:", owner, inbox,
   new Map([["workstation", { t3: machine.t3, shareQuestions: true }]]));
 const sync = () => bridge.sync("workstation");
@@ -26,7 +26,7 @@ try {
   await sync();
   machine.resolve(next);
   await sync();
-  console.log(inbox.messages.get("2")!.content);
+  console.log("Question DM removed →", !inbox.messages.has("2"));
   console.log("Late Discord reply →", await bridge.reply(reply("2", "1")));
 } finally {
   await bridge.close();

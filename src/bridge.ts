@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { answer, body, ownerReply, prompt, type Discord, type Message, type Owner } from "./discord.js";
+import { answer, body, ownerReply, prompt, type QuestionDiscord, type Message, type Owner } from "./discord.js";
 import { Ledger, type Ticket } from "./ledger.js";
 import { ResponseDenied, type Input, type Question, type T3 } from "./t3.js";
 import { choiceRow, dmControls, type Action, type Panels } from "./panel.js";
@@ -16,11 +16,13 @@ function fingerprint(q: Question) {
   return createHash("sha256").update(JSON.stringify(q)).digest("hex");
 }
 
+const dmGraceMs = 120_000;
+
 export class Bridge {
   private readonly ledger: Ledger;
   private queue = Promise.resolve();
 
-  constructor(path: string, private readonly owner: Owner, private readonly discord: Discord,
+  constructor(path: string, private readonly owner: Owner, private readonly discord: QuestionDiscord,
               private readonly sources: ReadonlyMap<string, Source>) {
     for (const name of sources.keys()) {
       if (!/^[a-z0-9_-]{1,64}$/i.test(name)) throw new Error("Use a stable machine alias");
@@ -105,12 +107,27 @@ export class Bridge {
 
   private async finish(t: Ticket) {
     this.ledger.mark(t, "closed");
-    if (t.messageId) await this.replace(t, t.panel ? "Resolved in T3." : "Closed in T3. No further reply needed.");
+    if (t.messageId) {
+      if (t.kind === "user_input" && !t.panel && t.pendingSince !== null && !t.discordAnswer) {
+        try {
+          await this.discord.remove(this.owner.dmChannelId, t.messageId);
+        } catch (error) {
+          // The delete may already have succeeded before a crash or lost receipt.
+          if ((error as { code?: number })?.code !== 10008) throw error;
+        }
+      } else {
+        await this.replace(t, t.panel ? "Resolved in T3." : "Closed in T3. No further reply needed.");
+      }
+    }
     this.ledger.mark(t, "done");
   }
 
   private async refresh(source: Source, t: Ticket) {
     if (t.state === "closed") return this.finish(t);
+    const waiting = t.kind === "user_input" && t.state === "queued" &&
+      t.pendingSince !== null && Date.now() < t.pendingSince + dmGraceMs;
+    // Mapped project questions still post immediately. No prompt read for a DM-only wait.
+    if (waiting && !(source.panels && source.shareQuestions)) return;
     // The pending tool excludes approvals and non-question elicitations.
     if (t.kind === "user_input" && !await source.t3.isPending(t)) {
       return this.finish(t);
@@ -135,26 +152,29 @@ export class Bridge {
     }
     // A lost receipt must never route a changed question to a second destination.
     if (t.panel) throw new Error("Question route or prompt changed");
+    if (waiting) return;
     const components = q ? dmControls(t, q, source.environmentId) : undefined;
     const preview = q && prompt(t.machine, q, !!components);
     const hash = q && preview ? fingerprint(q) : null;
-    if (hash) this.ledger.pinDM(t, hash);
     const fallback = t.kind === "approval" ? "Review a permission request in T3."
       : "Open T3 to answer a question.";
     const content = preview ?? t.machine + " · " + fallback;
+    // Reading the question or resolving a project route can take a while.
+    if (t.kind === "user_input" && !await source.t3.isPending(t)) return this.finish(t);
+    if (hash) this.ledger.pinDM(t, hash);
     const sent = await this.discord.send(this.owner.dmChannelId, {
       ...body(content), ...(preview && components ? { components } : {}), nonce: t.nonce, enforce_nonce: true,
     });
-    // A retry with the same nonce can return the original DM after a prompt change.
-    if (sent.content !== content || (t.fingerprint && t.fingerprint !== hash)) {
-      this.ledger.delivered(t, sent.id, null);
-      return this.localOnly({ ...t, messageId: sent.id });
-    }
-    this.ledger.delivered(t, sent.id, hash);
+    // Save the receipt before any more I/O. The owner may have answered during the POST.
+    const changed = sent.content !== content || (t.fingerprint && t.fingerprint !== hash);
+    this.ledger.delivered(t, sent.id, changed ? null : hash);
+    const posted = { ...t, messageId: sent.id };
+    if (t.kind === "user_input" && !await source.t3.isPending(t)) return this.finish(posted);
+    if (changed) return this.localOnly(posted);
   }
 
   private async localOnly(t: Ticket, reason = "Check this request in T3 before continuing.") {
-    this.ledger.mark(t, "uncertain");
+    this.ledger.markUncertain(t, false);
     await this.replace(t, reason);
     this.ledger.mark(t, "local");
   }
@@ -198,7 +218,7 @@ export class Bridge {
       if (!value) return "invalid";
       // Commit the claim before dispatch. A timeout can mean the answer landed.
       // Never replay it or fall back to a general thread message.
-      this.ledger.mark(t, "uncertain");
+      this.ledger.markUncertain(t, true);
       try {
         await source.t3.respond(t, q, value);
       } catch (error) {

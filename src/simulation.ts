@@ -18,11 +18,16 @@ export class Inbox implements Discord {
 
   async send(channel: string, payload: Body & { nonce: string; enforce_nonce: true }) {
     if (channel !== owner.dmChannelId) throw new Error("Unexpected destination");
-    const id = this.nonces.get(payload.nonce) ?? String(this.messages.size + 1);
+    const id = this.nonces.get(payload.nonce) ?? String(this.nonces.size + 1);
     if (!this.messages.has(id)) this.messages.set(id, payload);
     this.nonces.set(payload.nonce, id);
     if (this.loseReceipt) throw new Error("Missing Discord receipt");
     return { id, content: this.messages.get(id)!.content };
+  }
+
+  async remove(channel: string, id: string) {
+    if (channel !== owner.dmChannelId) throw new Error("Unexpected destination");
+    if (!this.messages.delete(id)) throw Object.assign(new Error("Unknown Message"), { code: 10008 });
   }
 
   async edit(channel: string, id: string, payload: Body) {
@@ -48,9 +53,11 @@ export class Machine {
   truncated = false;
   calls: object[] = [];
 
-  ask(input = ticket) {
+  constructor(private readonly questionAgeMs = 0) {}
+
+  ask(input = ticket, occurredAt = new Date(Date.now() - this.questionAgeMs).toISOString()) {
     this.pending.add(input.requestId);
-    this.streams["thread.needs_input"].push(input);
+    this.streams["thread.needs_input"].push({ ...input, occurredAt });
   }
 
   resolve(input = ticket) {

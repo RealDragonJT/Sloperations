@@ -8,6 +8,8 @@ export type Ticket = Input & {
   nonce: string;
   messageId: string | null;
   panel: string | null;
+  pendingSince: number | null;
+  discordAnswer: number;
   fingerprint: string | null;
   state: "queued" | "open" | "local" | "uncertain" | "closed" | "done";
 };
@@ -33,8 +35,14 @@ export class Ledger {
         state TEXT NOT NULL, PRIMARY KEY(machine, threadId, requestId)
       );
     `);
-    if (!db.prepare("PRAGMA table_info(tickets)").all().some(column => column.name === "panel")) {
-      db.exec("ALTER TABLE tickets ADD COLUMN panel TEXT");
+    const columns = db.prepare("PRAGMA table_info(tickets)").all().map(c => c.name);
+    if (!columns.includes("panel")) db.exec("ALTER TABLE tickets ADD COLUMN panel TEXT");
+    // A null timestamp keeps previously posted cards on their original close path.
+    if (!columns.includes("pendingSince")) {
+      db.exec("ALTER TABLE tickets ADD COLUMN pendingSince INTEGER");
+    }
+    if (!columns.includes("discordAnswer")) {
+      db.exec("ALTER TABLE tickets ADD COLUMN discordAnswer INTEGER NOT NULL DEFAULT 0");
     }
     db.prepare("INSERT OR IGNORE INTO recipient VALUES (1, ?, ?)").run(owner.userId, owner.dmChannelId);
     if (!db.prepare("SELECT 1 FROM recipient WHERE userId=? AND dmChannelId=?")
@@ -53,16 +61,20 @@ export class Ledger {
   savePage(machine: string, topic: Topic, page: { events: Input[]; cursor: string; truncated: boolean }) {
     const resolved = topic === "thread.input_resolved";
     const insert = this.db.prepare(`
-      INSERT INTO tickets (machine, threadId, requestId, kind, nonce, state)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO tickets (machine, threadId, requestId, kind, nonce, state, pendingSince)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(machine, threadId, requestId) DO UPDATE SET state='closed'
         WHERE excluded.state='closed' AND tickets.state != 'done'
     `);
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      const now = Date.now();
       for (const e of page.events) {
+        // Linked snapshots have IDs only. Duplicate events never restart the clock.
+        const opened = Date.parse(e.occurredAt ?? "");
         insert.run(machine, e.threadId, e.requestId, e.kind,
-          randomBytes(12).toString("hex"), resolved ? "closed" : "queued");
+          randomBytes(12).toString("hex"), resolved ? "closed" : "queued",
+          Number.isFinite(opened) ? Math.min(opened, now) : now);
       }
       if (page.truncated) {
         this.db.prepare("INSERT OR IGNORE INTO pending_gaps VALUES (?)").run(machine);
@@ -102,6 +114,13 @@ export class Ledger {
     if (!messageId) throw new Error("Discord returned no message ID");
     this.db.prepare("UPDATE tickets SET messageId=?, fingerprint=?, state=? WHERE nonce=?")
       .run(messageId, fingerprint, fingerprint ? "open" : "local", t.nonce);
+  }
+
+  markUncertain(t: Ticket, answering: boolean) {
+    // A lost response receipt must preserve the Discord confirmation across restarts.
+    this.db.prepare("UPDATE tickets SET state='uncertain', discordAnswer=? WHERE nonce=?")
+      .run(Number(answering), t.nonce);
+    t.discordAnswer = Number(answering);
   }
 
   mark(t: Ticket, state: Ticket["state"]) {

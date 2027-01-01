@@ -198,7 +198,7 @@ test("an extended T3 and Discord outage coalesces events and a restart recovers 
 });
 
 test("concurrent replies with identical T3 IDs stay bound to their machine", async () => {
-  const a = new Machine(), b = new Machine();
+  const a = new Machine(120_000), b = new Machine(120_000);
   const inbox = new Inbox();
   const bridge = new Bridge(":memory:", owner, inbox, new Map([
     ["a", { t3: a.t3, shareQuestions: true }], ["b", { t3: b.t3, shareQuestions: true }],

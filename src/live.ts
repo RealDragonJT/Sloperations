@@ -6,7 +6,7 @@ import { Bridge, type Source } from "./bridge.js";
 import { Panels } from "./panel.js";
 import { onControl } from "./interactions.js";
 import { Coordinator, isOwnerDM } from "./coordinator.js";
-import { attached, body, type Discord, type Message } from "./discord.js";
+import { attached, body, type QuestionDiscord, type Message } from "./discord.js";
 import { cli, finalReply, localMcp } from "./host.js";
 import { T3 } from "./t3.js";
 import { Turns } from "./turns.js";
@@ -90,8 +90,12 @@ async function start() {
   if (!store) withdrawGuilds(file, { ...owner, project, bot: botId });
   const attachments = store && process.env.COORDINATOR_ATTACHMENTS === "true"
     ? new Attachments(store, file, process.env.COORDINATOR_VIDEO === "true") : undefined;
-  const discord: Discord = {
+  const discord: QuestionDiscord = {
     send: sendPrivate(client.rest, dm.id),
+    async remove(channel, id) {
+      if (channel !== dm.id) throw new Error("Unexpected destination");
+      await client.rest.delete(Routes.channelMessage(dm.id, id));
+    },
     async edit(channel, id, payload) {
       if (channel !== dm.id) throw new Error("Unexpected destination");
       await client.rest.patch(Routes.channelMessage(dm.id, id), { body: payload });

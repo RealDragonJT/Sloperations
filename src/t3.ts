@@ -2,7 +2,7 @@ export type Topic = "thread.needs_input" | "thread.input_resolved";
 export type Kind = "user_input" | "approval";
 export class ResponseDenied extends Error {}
 export type Key = { threadId: string; requestId: string };
-export type Input = Key & { kind: Kind };
+export type Input = Key & { kind: Kind; occurredAt?: string };
 export type Question = {
   id: string;
   question: string;
@@ -42,7 +42,8 @@ function parseInput(topic: Topic, entry: unknown): Input {
       (event.kind !== "user_input" && event.kind !== "approval")) {
     throw new Error("Invalid T3 input event");
   }
-  return { threadId: event.threadId, requestId: event.requestId, kind: event.kind };
+  return { threadId: event.threadId, requestId: event.requestId, kind: event.kind,
+    occurredAt: nonempty(event.occurredAt) ? event.occurredAt : undefined };
 }
 
 // Only the simple, unambiguous subset of the question schema is answerable.
