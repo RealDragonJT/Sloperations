@@ -859,9 +859,10 @@ test("a file nobody addressed to the coordinator is fetched only when it asks", 
 
 test("a skipped file is found later by a mention that isn't a reply", async t => {
   const s = await setup(t, async () => false);
-  const first = await s.say(event(owner, "Episode 1", { attachments: [clip()] }));
-  const second = await s.say(event(owner, "Episode 2", { attachments: [clip()] }));
-  await s.say(event(owner, "secret plan", { channel_id: thread, attachments: [clip(thread)] }));
+  setAccess(s.db, server, artist.id, "media", true);
+  const first = await s.say(event(artist, "Episode 1", { attachments: [clip()] }));
+  const second = await s.say(event(artist, "Episode 2", { attachments: [clip()] }));
+  await s.say(event(artist, "secret plan", { channel_id: thread, attachments: [clip(thread)] }));
   await s.say(event(guest, "no access", { attachments: [clip()] }));
   await s.say(event({ id: "920000000000000002", bot: true }, "a bot", { attachments: [clip()] }));
   // Enough chatter to push both out of the waiting messages.
@@ -874,7 +875,7 @@ test("a skipped file is found later by a mention that isn't a reply", async t =>
   const listed = await s.call("guild_files", {});
   assert.deepEqual(listed.map((f: { message: string; text: string; files: string[] }) => [f.message, f.text, f.files]),
     [[second, "Episode 2", ["video/mp4"]], [first, "Episode 1", ["video/mp4"]]]);
-  assert.equal(listed[0].from.id, owner.id);
+  assert.equal(listed[0].from.id, artist.id);
   assert.equal((await s.grab(second)).files.length, 1);
   assert.equal(s.cdn.urls.length, 1);
   assert.equal(new URL(s.cdn.urls[0]!).pathname, new URL(s.discord.get(second)!.attachments![0]!.url).pathname);

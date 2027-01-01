@@ -112,6 +112,18 @@ async function setup(t: TestContext) {
   return { file, db, open, chat, create, talk, requests, coordinator, closers, host, discord, posts, patches, turns, notices, reports, replies, press, ask, status };
 }
 
+test("owner messages cannot create approval cards, even if the coordinator tries", async t => {
+  const s = await setup(t);
+  assert.equal((await s.ask({}, {}, owner)).status, "refused");
+  // Simulate a card queued by a companion still running the previous version.
+  const legacy = await s.ask();
+  s.db.prepare("UPDATE guild_requests SET asker=? WHERE id=?").run(JSON.stringify({ ...owner, kind: "owner" }), legacy.id);
+  await s.requests.flush();
+  assert.equal(s.status(legacy.id), "withdrawn");
+  assert.deepEqual(s.posts, []);
+  assert.equal((await s.ask({}, {}, { ...guest, username: owner.username })).status, "pending");
+});
+
 test("a request travels from a server thread to the owner's card and back with its source", async t => {
   const s = await setup(t);
   const client = new Client({ name: "test", version: "1" });
@@ -513,7 +525,7 @@ test("owner guild activity releases held and new cards only in that channel duri
   await s.chat.receive(message);
   await until(() => !!s.db.prepare("SELECT card FROM guild_requests WHERE id=?").get(held.id)?.card);
   await s.chat.receive(message);
-  const fresh = await s.ask({}, {}, owner);
+  const fresh = await s.ask({}, {}, { ...guest, id: "930000000000000003" });
   await until(() => s.posts.length === 2);
   await s.requests.flush();
   assert.deepEqual(s.posts.map(p => p.nonce), [held.id, fresh.id]);

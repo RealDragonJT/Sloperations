@@ -148,7 +148,7 @@ export function companion(db: DatabaseSync, files?: Attachments) {
       inputSchema: { message },
     }, ({ message }) => result(queuePost(db, message, "delete")));
     server.registerTool("guild_request", {
-      description: "Privately ask the owner to approve or deny something a server message asked for. Sends the owner a DM card linked to that message. State the exact request and the narrowest scope. Include who, where and how long. The decision arrives later as its own [Owner decision] turn, so end this turn without waiting. Nothing is approved until then, and approval runs nothing by itself. Calling again for the same message with other wording replaces its open card.",
+      description: "Privately ask the owner to approve or deny something a non-owner asked for in server chat. Never use for the owner's own requests. Sends the owner a DM card linked to that message. State the exact request and the narrowest scope. Include who, where and how long. The decision arrives later as its own [Owner decision] turn, so end this turn without waiting. Nothing is approved until then, and approval runs nothing by itself. Calling again for the same message with other wording replaces its open card.",
       inputSchema: { message, kind: z.enum(["permission", "media", "general"]),
         request: z.string().trim().min(1).max(450), scope: z.string().trim().min(1).max(250) },
     }, args => result(openRequest(db, args)));
