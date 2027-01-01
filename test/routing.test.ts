@@ -68,13 +68,17 @@ test("initial baseline, private coordinator exclusion, project edits, completion
   router.close();
 });
 
-test("linked questions reach only the owner DM and a reply targets the same host", async () => {
+test("linked questions reach only the owner DM and a reply targets the same host", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
   const { t3, machine, data, sent, publish } = fixture();
   const router = new Router(":memory:", publish);
   const inbox = new Inbox();
   const bridge = new Bridge(":memory:", owner, inbox, new Map([[host.alias, { t3, shareQuestions: true }]]));
   data.rows = [{ ...row, waitingForInput: true }];
   machine.ask();
+  await router.sync(host, t3, bridge);
+  assert.equal(inbox.messages.size, 0);
+  t.mock.timers.tick(120_000);
   await router.sync(host, t3, bridge);
   await router.flush();
   assert.match(inbox.messages.get("1")!.content, /Which format/);
@@ -84,11 +88,14 @@ test("linked questions reach only the owner DM and a reply targets the same host
   assert.deepEqual(machine.answers, [{ format: "JSON" }]);
   machine.ask({ ...ticket, requestId: "next" });
   await router.sync(host, t3, bridge);
+  t.mock.timers.tick(120_000);
+  await router.sync(host, t3, bridge);
+  assert.ok(inbox.messages.has("2"));
   machine.resolve({ ...ticket, requestId: "next" });
   data.rows = [row];
   await router.sync(host, t3, bridge);
   await router.flush();
-  assert.match(inbox.messages.get("2")!.content, /Closed/);
+  assert.equal(inbox.messages.has("2"), false);
   assert.match(sent.find(s => s.message === "3")!.notice.title, /Closed/);
   assert.equal(await bridge.reply(reply("2", "1")), "ignored");
   await bridge.close();
@@ -148,9 +155,11 @@ test("renaming a historical run beyond page one stays quiet, a new run posts", a
   router.close();
 });
 
-test("a T3 access refusal sends the owner to T3 without retrying or leaking the error", async () => {
+test("a T3 access refusal sends the owner to T3 without retrying or leaking the error", async t => {
+  t.mock.timers.enable({ apis: ["Date"] });
   const inbox = new Inbox();
   let dispatches = 0;
+  let pending = true;
   const call = localMcp(4444, async () => "fixture", async (_, init) => {
     const { action } = JSON.parse(String(init?.body)).params.arguments;
     if (action === "respond") {
@@ -158,17 +167,22 @@ test("a T3 access refusal sends the owner to T3 without retrying or leaking the 
       const text = JSON.stringify({ code: "runtime_mode_escalation_denied", message: "private details" });
       return Response.json({ id: 1, result: { isError: true, content: [{ type: "text", text }] } });
     }
-    const structuredContent = action === "list" ? { requestIds: [ticket.requestId] } :
+    const structuredContent = action === "list" ? { requestIds: pending ? [ticket.requestId] : [] } :
       { requestId: ticket.requestId, questions: [{ id: "food", question: "Snack?", options: [] }] };
     return Response.json({ id: 1, result: { structuredContent } });
   });
   const bridge = new Bridge(":memory:", owner, inbox, new Map([[host.alias,
     { t3: new T3(call, host.environmentId), shareQuestions: true }]]));
   await bridge.reconcile(host.alias, [ticket]);
+  t.mock.timers.tick(120_000);
+  await bridge.reconcile(host.alias, [ticket]);
   assert.equal(await bridge.reply(reply("1", "snack")), "denied");
   assert.match(inbox.messages.get("1")!.content, /Answer in T3/);
   assert.doesNotMatch(inbox.messages.get("1")!.content, /private details/);
   assert.equal(await bridge.reply(reply("1", "snack")), "ignored");
+  pending = false;
+  await bridge.reconcile(host.alias, []);
+  assert.equal(inbox.messages.size, 0);
   assert.equal(dispatches, 1);
   await bridge.close();
 });

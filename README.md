@@ -14,7 +14,7 @@ pnpm demo
 pnpm test
 ```
 
-The first simulated thread asks which format to export. By default the owner replies with `2`, which the bridge maps to the **JSON** option. Try `pnpm demo 1` to choose CSV instead. A second question is answered inside T3. Its DM closes and a late Discord reply is ignored.
+The simulator starts with questions already two minutes old. The first thread asks which format to export. By default the owner replies with `2`, which the bridge maps to the **JSON** option. Try `pnpm demo 1` to choose CSV instead. A second question is answered inside T3. Its DM disappears and a late Discord reply is ignored.
 
 Node 22 may print an experimental warning for its built-in SQLite module.
 
@@ -48,7 +48,9 @@ DM `!status` to check connectivity without running a model. New instructions wai
 
 **Follow-up DMs.** By default every DM waits for its own turn. With `COORDINATOR_STEERING=true`, a DM sent while the coordinator is still answering an earlier one joins that turn, in order, and one reply covers them all. The bridge names the exact run, so a DM never joins unrelated work or a question discussion. It queues behind those instead. Each message is queued before it is steered. One that arrives too late therefore keeps its own turn and reply. Follow-ups carry the time they were sent, with a note that they don't answer or approve anything said later. The steering grant can only queue a message to the coordinator conversation and steer a queued message there. If T3 refuses it, new DMs queue as before. A Discord reply or a request decision is not sent another way, and the owner is told it wasn't confirmed. This state is in memory. After a restart, replies to unfinished turns stay in T3.
 
-**Trust boundary.** Anyone controlling the configured Discord account can give instructions to a real agent with the project's permissions. Protect that account, restrict the project and set coordinator instructions there. The local adapter issues temporary T3 sessions with orchestration read and operate scopes. It uses the host CLI for chat and sends polling, question and steering requests only to loopback. DMs and replies are retained in Discord and T3. If the first launch loses its receipt, inspect the dedicated project before recovering the conversation mapping. Never blindly replay a task.
+**Question DMs.** The bridge checks again on the first poll after two minutes and sends a card only if the question is still pending. The clock starts at the local T3 event time or the first observation of a linked request and survives restarts. Answer in T3 and the bridge removes its new DM card. Answers sent through Discord keep the existing confirmation. Older cards, project channels and permission alerts keep their original behavior.
+
+**Trust boundary.** Anyone controlling the configured Discord account can give instructions to a real agent with the project's permissions. Protect that account, restrict the project and set coordinator instructions there. The local adapter issues temporary T3 sessions with orchestration read and operate scopes. It uses the host CLI for chat and sends polling, question and steering requests only to loopback. Discord and T3 may retain messages. If the first launch loses its receipt, inspect the dedicated project before recovering the conversation mapping. Never blindly replay a task.
 
 ## Provision one private Discord server
 

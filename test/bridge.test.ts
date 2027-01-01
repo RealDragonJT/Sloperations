@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { Bridge, type Source } from "../src/bridge.js";
 import { Inbox, Machine, owner, question, reply, ticket } from "../src/simulation.js";
@@ -11,8 +12,8 @@ import { T3 } from "../src/t3.js";
 
 async function setup(t: TestContext) {
   const inbox = new Inbox();
-  const machine = new Machine();
-  const other = new Machine();
+  const machine = new Machine(120_000);
+  const other = new Machine(120_000);
   const sources = new Map<string, Source>([
     ["first", { t3: machine.t3, shareQuestions: true }],
     ["second", { t3: other.t3, shareQuestions: true }],
@@ -26,14 +27,155 @@ async function setup(t: TestContext) {
     rmSync(dir, { recursive: true, force: true });
   });
   const sync = () => app.bridge.sync("first");
-  const restart = async () => {
+  const restart = async (offline?: (path: string) => void) => {
     await app.bridge.close();
+    offline?.(file);
     app.bridge = start();
   };
   await sync();
   await app.bridge.sync("second");
   return { app, machine, other, inbox, sync, restart, sources, file };
 }
+
+test("local grace starts at the event, survives restart and sends once at two minutes", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 30_000 });
+  const { machine, sync, restart, inbox } = await setup(t);
+  const sends = t.mock.method(inbox, "send");
+  machine.ask(ticket, new Date(0).toISOString());
+  await sync();
+  t.mock.timers.tick(89_999);
+  await restart();
+  machine.ask(ticket, new Date().toISOString());
+  await sync();
+  assert.equal(inbox.messages.size, 0);
+  t.mock.timers.tick(1);
+  await Promise.all([sync(), sync()]);
+  await restart();
+  await sync();
+  assert.equal(sends.mock.callCount(), 1);
+  assert.equal(inbox.messages.size, 1);
+  assert.match(inbox.messages.get("1")!.content, /Which format/);
+});
+
+test("a quick T3 answer during grace leaves no DM and does not delay permission alerts", async t => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const { machine, sync, inbox, restart } = await setup(t);
+  machine.ask(ticket, new Date().toISOString());
+  machine.ask({ ...ticket, requestId: "permission", kind: "approval" }, new Date().toISOString());
+  await sync();
+  assert.match(inbox.messages.get("1")!.content, /permission/);
+  machine.resolve();
+  await restart();
+  t.mock.timers.tick(180_000);
+  await sync();
+  assert.deepEqual([...inbox.messages.keys()], ["1"]);
+  assert.equal(inbox.nonces.size, 1);
+});
+
+test("linked grace is per request and a stale snapshot never wakes a resolved DM", async t => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const { app, machine, inbox, restart } = await setup(t);
+  const second = { ...ticket, requestId: "second" };
+  const scan = () => app.bridge.reconcile("first", [ticket, second]);
+  machine.ask();
+  await app.bridge.reconcile("first", [ticket]);
+  t.mock.timers.tick(60_000);
+  machine.ask(second);
+  await scan();
+  machine.resolve();
+  await restart();
+  t.mock.timers.tick(60_000);
+  await scan();
+  assert.equal(inbox.nonces.size, 0);
+  t.mock.timers.tick(60_000);
+  await scan();
+  await scan();
+  assert.equal(inbox.nonces.size, 1);
+  assert.equal(await app.bridge.reply(reply("1", "1")), "accepted");
+  assert.equal(machine.pending.size, 0);
+});
+
+test("a T3 answer during prompt lookup suppresses the DM before dispatch", async t => {
+  const { machine, inbox, sync } = await setup(t);
+  machine.ask();
+  const read = machine.t3.read.bind(machine.t3);
+  machine.t3.read = async key => {
+    const q = await read(key);
+    machine.resolve();
+    return q;
+  };
+  await sync();
+  assert.equal(inbox.nonces.size, 0);
+});
+
+test("a T3 answer during Discord delivery removes just that card immediately", async t => {
+  const { machine, inbox, sync } = await setup(t);
+  machine.ask({ ...ticket, requestId: "first" });
+  await sync();
+  const send = inbox.send.bind(inbox);
+  inbox.send = async (...args) => {
+    machine.resolve();
+    return send(...args);
+  };
+  machine.ask();
+  await sync();
+  assert.equal(inbox.nonces.size, 2);
+  assert.deepEqual([...inbox.messages.keys()], ["1"]);
+});
+
+test("a failed post-send pending check cannot repeat delivery after restart", async t => {
+  const { machine, inbox, sync, restart } = await setup(t);
+  const sends = t.mock.method(inbox, "send");
+  const pending = machine.t3.isPending.bind(machine.t3);
+  machine.t3.isPending = async key => {
+    if (inbox.messages.size) throw new Error("offline");
+    return pending(key);
+  };
+  machine.ask();
+  await assert.rejects(sync(), AggregateError);
+  await restart();
+  machine.t3.isPending = pending;
+  await sync();
+  assert.equal(sends.mock.callCount(), 1);
+  machine.resolve();
+  await sync();
+  assert.equal(inbox.messages.size, 0);
+});
+
+test("an unconfirmed delete retries after restart and tolerates an already missing card", async t => {
+  const { machine, inbox, sync, restart, app } = await setup(t);
+  machine.ask();
+  await sync();
+  machine.resolve();
+  const remove = inbox.remove.bind(inbox);
+  inbox.remove = async (...args) => {
+    await remove(...args);
+    throw new Error("lost delete receipt");
+  };
+  await assert.rejects(sync(), AggregateError);
+  await restart();
+  assert.equal(await app.bridge.reply(reply("1", "2")), "ignored");
+  inbox.remove = remove;
+  await sync();
+  inbox.remove = async () => assert.fail("already closed");
+  await sync();
+  assert.equal(inbox.messages.size, 0);
+  assert.equal(inbox.nonces.size, 1);
+});
+
+test("pre-upgrade DMs keep their original close behavior", async t => {
+  const { machine, inbox, sync, restart } = await setup(t);
+  machine.ask();
+  await sync();
+  await restart(path => {
+    const db = new DatabaseSync(path);
+    db.exec("ALTER TABLE tickets DROP COLUMN pendingSince; ALTER TABLE tickets DROP COLUMN discordAnswer");
+    db.close();
+  });
+  machine.resolve();
+  await sync();
+  assert.match(inbox.messages.get("1")!.content, /Closed/);
+});
 
 test("a reply targets one exact request and competing replies cannot dispatch twice", async t => {
   const { app, machine, inbox, sync } = await setup(t);
@@ -79,7 +221,7 @@ test("same thread and request IDs from two machines remain isolated", async t =>
   assert.deepEqual(machine.answers, []);
 });
 
-test("an answer in T3 closes the DM even across restart and replay", async t => {
+test("an answer in T3 removes the DM even across restart and replay", async t => {
   const { app, machine, inbox, sync, restart } = await setup(t);
   machine.ask();
   await sync();
@@ -88,8 +230,8 @@ test("an answer in T3 closes the DM even across restart and replay", async t => 
   await sync();
   machine.ask();
   await sync();
-  assert.equal(inbox.messages.size, 1);
-  assert.match(inbox.messages.get("1")!.content, /Closed/);
+  assert.equal(inbox.messages.size, 0);
+  assert.equal(inbox.nonces.size, 1);
   assert.equal(await app.bridge.reply(reply("1", "1")), "ignored");
   assert.deepEqual(machine.answers, []);
 });
@@ -235,20 +377,32 @@ test("a lost T3 acknowledgement never causes a second write", async t => {
   assert.match(inbox.messages.get("1")!.content, /Closed/);
 });
 
-test("a failure before dispatch leaves the answer to the user in T3", async t => {
+test("a timed-out Discord answer that lands after recovery keeps its confirmation", async t => {
   const { app, machine, inbox, sources, sync, restart } = await setup(t);
   machine.ask();
   await sync();
+  let complete!: () => Promise<unknown>;
+  let attempts = 0;
   sources.get("first")!.t3 = new T3(async (method, params) => {
-    if (JSON.stringify(params).includes('"respond"')) throw new Error("offline");
+    if (JSON.stringify(params).includes('"respond"')) {
+      attempts++;
+      complete = () => machine.call(method, params);
+      throw new Error("timeout");
+    }
     return machine.call(method, params);
   });
-  await assert.rejects(app.bridge.reply(reply("1", "1")), /offline/);
+  await assert.rejects(app.bridge.reply(reply("1", "1")), /timeout/);
   await restart();
   await sync();
   assert.match(inbox.messages.get("1")!.content, /Check this request/);
   assert.equal(await app.bridge.reply(reply("1", "2")), "ignored");
   assert.deepEqual(machine.answers, []);
+  await restart();
+  await complete();
+  await sync();
+  assert.equal(attempts, 1);
+  assert.deepEqual(machine.answers, [{ format: "CSV" }]);
+  assert.match(inbox.messages.get("1")?.content ?? "", /Closed in T3/);
 });
 
 test("a history gap survives delivery failure and restart until the next successful sync", async t => {

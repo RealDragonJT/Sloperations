@@ -14,6 +14,10 @@ export type Discord = {
   edit(channelId: string, messageId: string, body: Body): Promise<void>;
 };
 
+export type QuestionDiscord = Discord & {
+  remove(channelId: string, messageId: string): Promise<void>;
+};
+
 // Only accept original MESSAGE_CREATE events from an authenticated gateway.
 export type Message = {
   attachments?: Attachment[];
