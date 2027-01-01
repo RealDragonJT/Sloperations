@@ -159,6 +159,7 @@ test("a T3 access refusal sends the owner to T3 without retrying or leaking the 
   t.mock.timers.enable({ apis: ["Date"] });
   const inbox = new Inbox();
   let dispatches = 0;
+  let pending = true;
   const call = localMcp(4444, async () => "fixture", async (_, init) => {
     const { action } = JSON.parse(String(init?.body)).params.arguments;
     if (action === "respond") {
@@ -166,7 +167,7 @@ test("a T3 access refusal sends the owner to T3 without retrying or leaking the 
       const text = JSON.stringify({ code: "runtime_mode_escalation_denied", message: "private details" });
       return Response.json({ id: 1, result: { isError: true, content: [{ type: "text", text }] } });
     }
-    const structuredContent = action === "list" ? { requestIds: [ticket.requestId] } :
+    const structuredContent = action === "list" ? { requestIds: pending ? [ticket.requestId] : [] } :
       { requestId: ticket.requestId, questions: [{ id: "food", question: "Snack?", options: [] }] };
     return Response.json({ id: 1, result: { structuredContent } });
   });
@@ -179,6 +180,9 @@ test("a T3 access refusal sends the owner to T3 without retrying or leaking the 
   assert.match(inbox.messages.get("1")!.content, /Answer in T3/);
   assert.doesNotMatch(inbox.messages.get("1")!.content, /private details/);
   assert.equal(await bridge.reply(reply("1", "snack")), "ignored");
+  pending = false;
+  await bridge.reconcile(host.alias, []);
+  assert.equal(inbox.messages.size, 0);
   assert.equal(dispatches, 1);
   await bridge.close();
 });

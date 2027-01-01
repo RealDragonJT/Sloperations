@@ -173,9 +173,12 @@ export class Bridge {
     if (changed) return this.localOnly(posted);
   }
 
-  private async localOnly(t: Ticket, reason = "Check this request in T3 before continuing.") {
-    this.ledger.markUncertain(t, false);
-    await this.replace(t, reason);
+  private async localOnly(t: Ticket, reason: "check" | "denied" = "check") {
+    // A still-pending request can accept a timed-out Discord answer later.
+    this.ledger.markUncertain(t, reason !== "denied" && !!t.discordAnswer);
+    await this.replace(t, reason === "denied"
+      ? "The bridge lacks access to answer this thread. Answer in T3."
+      : "Check this request in T3 before continuing.");
     this.ledger.mark(t, "local");
   }
 
@@ -223,7 +226,7 @@ export class Bridge {
         await source.t3.respond(t, q, value);
       } catch (error) {
         if (!(error instanceof ResponseDenied)) throw error;
-        await this.localOnly(t, "The bridge lacks access to answer this thread. Answer in T3.");
+        await this.localOnly(t, "denied");
         return "denied";
       }
       await this.finish(t);

@@ -377,23 +377,32 @@ test("a lost T3 acknowledgement never causes a second write", async t => {
   assert.match(inbox.messages.get("1")!.content, /Closed/);
 });
 
-test("a failure before dispatch leaves the answer to the user in T3", async t => {
+test("a timed-out Discord answer that lands after recovery keeps its confirmation", async t => {
   const { app, machine, inbox, sources, sync, restart } = await setup(t);
   machine.ask();
   await sync();
+  let complete!: () => Promise<unknown>;
+  let attempts = 0;
   sources.get("first")!.t3 = new T3(async (method, params) => {
-    if (JSON.stringify(params).includes('"respond"')) throw new Error("offline");
+    if (JSON.stringify(params).includes('"respond"')) {
+      attempts++;
+      complete = () => machine.call(method, params);
+      throw new Error("timeout");
+    }
     return machine.call(method, params);
   });
-  await assert.rejects(app.bridge.reply(reply("1", "1")), /offline/);
+  await assert.rejects(app.bridge.reply(reply("1", "1")), /timeout/);
   await restart();
   await sync();
   assert.match(inbox.messages.get("1")!.content, /Check this request/);
   assert.equal(await app.bridge.reply(reply("1", "2")), "ignored");
   assert.deepEqual(machine.answers, []);
-  machine.resolve();
+  await restart();
+  await complete();
   await sync();
-  assert.equal(inbox.messages.size, 0);
+  assert.equal(attempts, 1);
+  assert.deepEqual(machine.answers, [{ format: "CSV" }]);
+  assert.match(inbox.messages.get("1")?.content ?? "", /Closed in T3/);
 });
 
 test("a history gap survives delivery failure and restart until the next successful sync", async t => {
